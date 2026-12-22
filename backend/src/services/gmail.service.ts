@@ -16,10 +16,11 @@ import { OAuth2Client } from 'google-auth-library';
 import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
+import { DATA_DIR } from '../config/env';
 import { logger } from '../utils/logger';
 import { withRetry, withTimeout, isTransientError, sleep } from '../utils/retry';
 
-const TOKENS_PATH = path.join(__dirname, '../../data/tokens.json');
+const TOKENS_PATH = path.join(DATA_DIR, 'tokens.json');
 const SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'];
 
 export interface ParsedEmail {
@@ -89,7 +90,8 @@ export class GmailService {
     const tokens = JSON.parse(fs.readFileSync(TOKENS_PATH, 'utf8'));
     this.auth.setCredentials(tokens);
 
-    // Persist refreshed tokens automatically
+    // Persist refreshed tokens automatically (one listener, however often we load)
+    this.auth.removeAllListeners('tokens');
     this.auth.on('tokens', (newTokens) => {
       const merged = { ...tokens, ...newTokens };
       this.saveTokens(merged);
@@ -217,7 +219,7 @@ export class GmailService {
                 userId: 'me',
                 id: messageId,
                 format: 'metadata',
-                metadataHeaders: ['From', 'Subject', 'Date'],
+                metadataHeaders: ['From', 'Subject', 'Date', 'List-Unsubscribe', 'Precedence'],
               }),
             15_000,
             `gmail.messages.get.metadata(${messageId})`
@@ -371,16 +373,18 @@ export class GmailService {
   }
 
   /**
-   * Recursively walks the Gmail MIME tree and extracts both text/plain and
-   * text/html (stripped) when available, then merges them.
+   * Walks the MIME tree for text/plain and text/html. Uses the plain part when
+   * it has real content; many senders put only "view in browser" there.
    */
   private extractBodyText(
     payload: gmail_v1.Schema$MessagePart,
     depth = 0
   ): string | null {
     const parts = this.extractBodyParts(payload, depth);
-    const merged = [parts.plain, parts.html].filter(Boolean).join('\n\n').trim();
-    return merged || null;
+    const plain = parts.plain?.trim() ?? '';
+    const html = parts.html?.trim() ?? '';
+    const best = plain.length >= html.length * 0.5 ? plain : html;
+    return best || null;
   }
 
   private extractBodyParts(
@@ -413,6 +417,8 @@ export class GmailService {
 
   private stripHtml(html: string): string {
     return html
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<head[^>]*>[\s\S]*?<\/head>/gi, '')
       .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
       .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
       .replace(/<[^>]+>/g, ' ')
@@ -421,6 +427,8 @@ export class GmailService {
       .replace(/&lt;/g, '<')
       .replace(/&gt;/g, '>')
       .replace(/&quot;/g, '"')
+      .replace(/&#(\d{2,6});/g, (_, n) => { const c = Number(n); return c <= 0x10ffff ? String.fromCodePoint(c) : ' '; })
+      .replace(/&#x([0-9a-f]{2,5});/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
       .replace(/\s{2,}/g, ' ')
       .trim();
   }

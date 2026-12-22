@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import {
+  countPendingReviews,
   getSyncState,
   getActiveScanRun,
   listScanRuns,
@@ -36,35 +37,40 @@ router.get('/status', (_req: Request, res: Response) => {
     progressPercent,
     isRunning: scannerService.isCurrentlyRunning(),
     recentRuns,
+    pendingReviews: countPendingReviews(),
+    gmailConnected: gmailService.isAuthenticated(),
+    aiConfigured: openAIService.isConfigured(),
   });
 });
 
-// POST /api/scan/trigger — manually trigger an incremental scan
-router.post('/trigger', async (_req: Request, res: Response) => {
+/** Loads Gmail access, or answers the request with what is missing. */
+function readyToScan(res: Response): boolean {
   if (!openAIService.isConfigured()) {
-    res.status(503).json({
-      error: 'OpenAI is not configured. Set OPENAI_API_KEY to enable scanning.',
-    });
-    return;
+    res.status(503).json({ error: 'OpenAI is not configured. Set OPENAI_API_KEY to enable scanning.' });
+    return false;
   }
-
   if (scannerService.isCurrentlyRunning()) {
-    res.status(409).json({ error: 'Scan already in progress' });
-    return;
+    res.status(409).json({ error: 'A scan is already running' });
+    return false;
   }
-
   if (!gmailService.isAuthenticated()) {
-    res.status(403).json({ error: 'Gmail not authenticated. Complete OAuth first.' });
-    return;
+    res.status(403).json({ error: 'Gmail is not connected. Connect it first.' });
+    return false;
   }
+  gmailService.loadTokens();
+  return true;
+}
 
-  try {
-    gmailService.loadTokens();
-  } catch (err) {
-    res.status(500).json({ error: 'Failed to load Gmail tokens' });
-    return;
-  }
+// POST /api/scan/recheck — judge already-tracked emails again
+router.post('/recheck', (_req: Request, res: Response) => {
+  if (!readyToScan(res)) return;
+  void scannerService.runRecheck();
+  res.json({ message: 'Checking your tracked emails again' });
+});
 
+// POST /api/scan/trigger — manually trigger an incremental scan
+router.post('/trigger', (_req: Request, res: Response) => {
+  if (!readyToScan(res)) return;
   const syncState = getSyncState();
 
   if (!syncState.history_scan_completed) {
@@ -72,13 +78,13 @@ router.post('/trigger', async (_req: Request, res: Response) => {
     scannerService.runHistoricalScan().catch((err) => {
       logger.error('[scan/trigger] Historical scan error', { error: String(err) });
     });
-    res.json({ message: 'Historical scan started' });
+    res.json({ message: 'Scanning your full inbox history' });
   } else {
     // Queue incremental scan
     scannerService.runIncrementalScan().catch((err) => {
       logger.error('[scan/trigger] Incremental scan error', { error: String(err) });
     });
-    res.json({ message: 'Incremental scan started' });
+    res.json({ message: 'Checking for new emails' });
   }
 });
 

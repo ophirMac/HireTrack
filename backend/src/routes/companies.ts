@@ -15,21 +15,146 @@ import {
   listLeadMoves,
   listLeadContacts,
   updateLead,
+  createCompany,
+  findCompanyByName,
+  updateCompany,
+  mergeCompanies,
+  recomputeCompany,
 } from '../db';
 import { logger } from '../utils/logger';
+import { companyService } from '../services/company.service';
+import { logoService } from '../services/logo.service';
+import { isUsableCompanyName, registrableDomain } from '../services/job-signals';
 import { openAIService } from '../services/openai.service';
 
 const router = Router();
 const ALLOWED_STATUSES = [
   'applied',
-  'rejected',
+  'interviewing',
   'offer',
+  'rejected',
 ] as const;
 
 // GET /api/companies — list all companies with interaction count
-router.get('/', (_req: Request, res: Response) => {
-  const companies = listCompanies();
-  res.json({ companies });
+router.get('/', (req: Request, res: Response) => {
+  res.json({ companies: listCompanies({ dismissed: req.query.dismissed === '1' }) });
+});
+
+type Editable = Partial<Record<'name' | 'domain' | 'role' | 'notes' | 'job_url', string | null>>;
+
+/** Validates the text fields a user can edit. Throws with a readable message. */
+function parseEditable(body: Record<string, unknown>): Editable {
+  const out: Editable = {};
+  const limits = { name: 80, domain: 200, role: 120, notes: 5000, job_url: 1000 } as const;
+  for (const key of Object.keys(limits) as Array<keyof typeof limits>) {
+    if (!(key in body)) continue;
+    const v = body[key];
+    if (v !== null && typeof v !== 'string') throw new Error(`${key} must be text`);
+    out[key] = v?.trim().slice(0, limits[key]) || null;
+  }
+  if ('name' in out && !isUsableCompanyName(out.name ?? null)) throw new Error('Enter a company name');
+  if (out.domain) {
+    const domain = registrableDomain(out.domain);
+    if (!domain) throw new Error('Enter a website like acme.com');
+    out.domain = domain;
+  }
+  if (out.job_url && !/^https?:\/\//i.test(out.job_url)) throw new Error('The job link must start with http:// or https://');
+  return out;
+}
+
+const badRequest = (res: Response, err: unknown): void => {
+  const message = err instanceof Error ? err.message : 'Invalid input';
+  if (/UNIQUE constraint/.test(message)) res.status(409).json({ error: 'Another company already uses that website. Merge them instead.' });
+  else res.status(400).json({ error: message });
+};
+
+// POST /api/companies — add an application by hand
+router.post('/', (req: Request, res: Response) => {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const fields = parseEditable({ name: null, ...body });
+    const status = body.status ?? 'applied';
+    if (!ALLOWED_STATUSES.includes(status as (typeof ALLOWED_STATUSES)[number])) throw new Error('Invalid status');
+    const date = typeof body.applied_at === 'string' ? new Date(body.applied_at) : new Date();
+    if (Number.isNaN(date.getTime())) throw new Error('Invalid date');
+
+    const existing = findCompanyByName(fields.name!);
+    if (existing && !existing.dismissed_at) {
+      res.status(409).json({ error: `${existing.name} is already in your list`, company_id: existing.id });
+      return;
+    }
+    const company = createCompany({
+      name: fields.name!,
+      domain: fields.domain,
+      role: fields.role,
+      notes: fields.notes,
+      job_url: fields.job_url,
+      first_interaction_at: date.toISOString(),
+      last_interaction_at: date.toISOString(),
+    });
+    updateCompanyStatusManual(company.id, status as string);
+    if (company.domain) void logoService.resolveForCompany(company.id, company.domain);
+    res.status(201).json({ company: getCompanyById(company.id) });
+  } catch (err) {
+    badRequest(res, err);
+  }
+});
+
+// PATCH /api/companies/:id — edit details
+router.patch('/:id', (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  const company = Number.isNaN(id) ? undefined : getCompanyById(id);
+  if (!company) {
+    res.status(404).json({ error: 'Company not found' });
+    return;
+  }
+  try {
+    const fields = parseEditable((req.body ?? {}) as Record<string, unknown>);
+    const domainChanged = fields.domain !== undefined && fields.domain !== company.domain;
+    const updated = updateCompany(id, {
+      ...(fields as Parameters<typeof updateCompany>[1]),
+      ...(domainChanged && { logo_url: null }),
+    });
+    if (domainChanged && fields.domain) void logoService.resolveForCompany(id, fields.domain);
+    res.json({ company: updated });
+  } catch (err) {
+    badRequest(res, err);
+  }
+});
+
+// POST /api/companies/:id/dismiss — remove from the tracker (restorable)
+// body: { not_a_job: boolean } — true also teaches the detector
+router.post('/:id/dismiss', (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (Number.isNaN(id) || !getCompanyById(id)) {
+    res.status(404).json({ error: 'Company not found' });
+    return;
+  }
+  res.json(companyService.dismiss(id, req.body?.not_a_job === true));
+});
+
+// POST /api/companies/:id/restore
+router.post('/:id/restore', (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  if (Number.isNaN(id) || !getCompanyById(id)) {
+    res.status(404).json({ error: 'Company not found' });
+    return;
+  }
+  companyService.restore(id);
+  res.json({ company: getCompanyById(id) });
+});
+
+// POST /api/companies/:id/merge — move everything into another company
+router.post('/:id/merge', (req: Request, res: Response) => {
+  const id = parseInt(req.params.id, 10);
+  const into = Number(req.body?.into);
+  if (!Number.isInteger(into) || into === id || !getCompanyById(id) || !getCompanyById(into)) {
+    res.status(400).json({ error: 'Choose another company to merge into' });
+    return;
+  }
+  mergeCompanies(id, into);
+  recomputeCompany(into);
+  res.json({ company: getCompanyById(into) });
 });
 
 // GET /api/companies/:id — company detail with full interaction timeline + contacts + source lead

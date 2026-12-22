@@ -3,6 +3,16 @@
 import { DatabaseSync } from 'node:sqlite';
 import path from 'path';
 import fs from 'fs';
+import { DATA_DIR } from '../config/env';
+import { deriveStatus } from '../services/pipeline-status';
+import {
+  CLASSIFIER_VERSION,
+  isSharedDomain,
+  normalizeCompanyName,
+  registrableDomain,
+  type EmailCategory,
+  type PipelineStatus,
+} from '../services/job-signals';
 import { logger } from '../utils/logger';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -14,14 +24,31 @@ export interface Company {
   logo_url: string | null;
   current_status: string;
   status_override: number;
+  status_override_at: string | null;
+  role: string | null;
+  notes: string | null;
+  job_url: string | null;
+  /** Set when removed from the tracker. Kept so it can be restored. */
+  dismissed_at: string | null;
+  dismissed_by: 'user' | 'auto' | null;
   first_interaction_at: string | null;
   last_interaction_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
+export interface CompanyEvent {
+  at: string;
+  status: PipelineStatus;
+  category: EmailCategory | null;
+}
+
 export interface CompanyWithStats extends Company {
   interaction_count: number;
+  latest_subject: string | null;
+  latest_category: EmailCategory | null;
+  /** Oldest → newest, for the timeline. */
+  events: CompanyEvent[];
 }
 
 export interface Email {
@@ -41,15 +68,26 @@ export interface Email {
   final_classification_confidence: number | null;
   full_body_fetched: number;
   processed_flag: number;
+  category: EmailCategory | null;
+  analysis_json: string | null;
+  decision_reason: string | null;
+  review_state: ReviewState | null;
+  user_label: number | null;
+  labelled_at: string | null;
+  classifier_version: number | null;
   created_at: string;
 }
+
+/** pending = waiting for the user, accepted / rejected = the user decided. */
+export type ReviewState = 'pending' | 'accepted' | 'rejected';
 
 export interface JobInteraction {
   id: number;
   company_id: number;
   email_id: number;
   role: string | null;
-  status: string;
+  status: PipelineStatus;
+  category: EmailCategory | null;
   extracted_confidence: number | null;
   raw_extraction_json: string | null;
   created_at: string;
@@ -61,6 +99,9 @@ export interface JobInteractionWithEmail extends JobInteraction {
   from_address: string | null;
   from_name: string | null;
   received_at: string | null;
+  gmail_message_id: string;
+  thread_id: string | null;
+  decision_reason: string | null;
 }
 
 export interface ScanRun {
@@ -87,7 +128,6 @@ export interface SyncState {
 
 // ─── DB Singleton ─────────────────────────────────────────────────────────────
 
-const DATA_DIR = path.join(__dirname, '../../data');
 const DB_PATH = path.join(DATA_DIR, 'hiretrack.db');
 const SCHEMA_PATH_CANDIDATES = [
   path.join(__dirname, 'schema.sql'),
@@ -126,7 +166,9 @@ export function getDb(): DatabaseSync {
     ensureEmailColumns(_db);
     ensureLeadColumns(_db);
     ensureCompanyContactsTable(_db);
+    ensureDetectionTables(_db);
     ensureCanonicalStatuses(_db);
+    recomputeAllCompanies();
 
     logger.info('Database initialized', { path: DB_PATH });
   }
@@ -139,6 +181,25 @@ function ensureCompanyColumns(db: DatabaseSync): void {
   if (!hasStatusOverride) {
     db.exec(`ALTER TABLE companies ADD COLUMN status_override INTEGER NOT NULL DEFAULT 0`);
   }
+  for (const col of ['status_override_at', 'role', 'notes', 'job_url', 'dismissed_at', 'dismissed_by']) {
+    if (!cols.some((c) => c.name === col)) db.exec(`ALTER TABLE companies ADD COLUMN ${col} TEXT`);
+  }
+}
+
+function ensureDetectionTables(db: DatabaseSync): void {
+  const interactionCols = db.prepare(`PRAGMA table_info(job_interactions)`).all() as Array<{ name: string }>;
+  if (!interactionCols.some((c) => c.name === 'category')) {
+    db.exec(`ALTER TABLE job_interactions ADD COLUMN category TEXT`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_emails_review ON emails(review_state);
+
+    CREATE TABLE IF NOT EXISTS blocked_senders (
+      address     TEXT PRIMARY KEY,
+      company_id  INTEGER REFERENCES companies(id) ON DELETE SET NULL,
+      created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+  `);
 }
 
 function ensureEmailColumns(db: DatabaseSync): void {
@@ -156,6 +217,12 @@ function ensureEmailColumns(db: DatabaseSync): void {
   }
   if (!has('final_classification_confidence')) {
     db.exec(`ALTER TABLE emails ADD COLUMN final_classification_confidence REAL`);
+  }
+  for (const col of ['category', 'analysis_json', 'decision_reason', 'review_state', 'labelled_at']) {
+    if (!has(col)) db.exec(`ALTER TABLE emails ADD COLUMN ${col} TEXT`);
+  }
+  for (const col of ['user_label', 'classifier_version']) {
+    if (!has(col)) db.exec(`ALTER TABLE emails ADD COLUMN ${col} INTEGER`);
   }
   if (!has('full_body_fetched')) {
     db.exec(`ALTER TABLE emails ADD COLUMN full_body_fetched INTEGER NOT NULL DEFAULT 0`);
@@ -192,6 +259,7 @@ function ensureCanonicalStatuses(db: DatabaseSync): void {
        SET status = CASE
          WHEN lower(status) = 'offer' THEN 'offer'
          WHEN lower(status) IN ('rejected', 'rejection') THEN 'rejected'
+         WHEN lower(status) IN ('interviewing', 'interview', 'assignment') THEN 'interviewing'
          ELSE 'applied'
        END;
 
@@ -199,6 +267,7 @@ function ensureCanonicalStatuses(db: DatabaseSync): void {
        SET current_status = CASE
          WHEN lower(current_status) = 'offer' THEN 'offer'
          WHEN lower(current_status) IN ('rejected', 'rejection') THEN 'rejected'
+         WHEN lower(current_status) IN ('interviewing', 'interview', 'assignment') THEN 'interviewing'
          ELSE 'applied'
        END;
   `);
@@ -215,44 +284,105 @@ function rows<T>(arr: unknown[]): T[] {
 
 // ─── Companies ────────────────────────────────────────────────────────────────
 
-export function listCompanies(): CompanyWithStats[] {
-  syncAllCompanyStatuses();
-  return rows<CompanyWithStats>(
-    getDb()
+/** Runs fn atomically. Not reentrant. */
+export function transaction<T>(fn: () => T): T {
+  const db = getDb();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function listCompanies(opts: { dismissed?: boolean } = {}): CompanyWithStats[] {
+  const db = getDb();
+  const companies = rows<Company>(
+    db
       .prepare(
-        `SELECT c.*,
-                COUNT(ji.id) AS interaction_count
-           FROM companies c
-           LEFT JOIN job_interactions ji ON ji.company_id = c.id
-          GROUP BY c.id
-          ORDER BY c.last_interaction_at DESC`
+        `SELECT * FROM companies
+          WHERE dismissed_at IS ${opts.dismissed ? 'NOT NULL' : 'NULL'}
+          ORDER BY ${opts.dismissed ? 'dismissed_at' : 'last_interaction_at'} DESC`
       )
       .all()
   );
+  const events = rows<CompanyEvent & { company_id: number; role: string | null; subject: string | null }>(
+    db
+      .prepare(
+        `SELECT ji.company_id, ji.status, ji.category, ji.role, e.subject,
+                COALESCE(e.received_at, ji.created_at) AS at
+           FROM job_interactions ji
+           JOIN emails e ON e.id = ji.email_id
+          ORDER BY at ASC`
+      )
+      .all()
+  );
+
+  const byCompany = new Map<number, typeof events>();
+  for (const e of events) {
+    const list = byCompany.get(e.company_id);
+    if (list) list.push(e);
+    else byCompany.set(e.company_id, [e]);
+  }
+
+  return companies.map((c) => {
+    const list = byCompany.get(c.id) ?? [];
+    const latest = list[list.length - 1];
+    return {
+      ...c,
+      role: c.role ?? [...list].reverse().find((e) => e.role)?.role ?? null,
+      interaction_count: list.length,
+      latest_subject: latest?.subject ?? null,
+      latest_category: latest?.category ?? null,
+      events: list.map(({ at, status, category }) => ({ at, status, category })),
+    };
+  });
 }
 
 export function getCompanyById(id: number): Company | undefined {
-  syncCompanyStatus(id);
   const r = getDb().prepare(`SELECT * FROM companies WHERE id = ?`).get(id);
   return r ? row<Company>(r) : undefined;
 }
 
+/** Matches on the employer's own domain. Platform domains never identify a company. */
 export function findCompanyByDomain(domain: string): Company | undefined {
+  const reg = registrableDomain(domain);
+  if (!reg || isSharedDomain(reg)) return undefined;
   const r = getDb()
-    .prepare(`SELECT * FROM companies WHERE lower(domain) = lower(?)`)
-    .get(domain);
+    .prepare(`SELECT * FROM companies WHERE lower(domain) = @d OR lower(domain) LIKE '%.' || @d ORDER BY dismissed_at IS NOT NULL LIMIT 1`)
+    .get({ d: reg });
   return r ? row<Company>(r) : undefined;
 }
 
+/** Exact match after normalisation ("Wix.com Ltd" = "WIX"), never a substring. */
 export function findCompanyByName(name: string): Company | undefined {
-  const exact = getDb()
-    .prepare(`SELECT * FROM companies WHERE lower(name) = lower(?)`)
-    .get(name);
-  if (exact) return row<Company>(exact);
-  const like = getDb()
-    .prepare(`SELECT * FROM companies WHERE lower(name) LIKE lower(?) LIMIT 1`)
-    .get(`%${name}%`);
-  return like ? row<Company>(like) : undefined;
+  const target = normalizeCompanyName(name);
+  if (!target) return undefined;
+  return rows<Company>(getDb().prepare(`SELECT * FROM companies ORDER BY dismissed_at IS NOT NULL, id`).all()).find(
+    (c) => normalizeCompanyName(c.name) === target
+  );
+}
+
+/**
+ * The company another email in this thread belongs to. Only counts emails the
+ * current classifier or the user vouched for, so old mistakes don't spread.
+ */
+export function findCompanyByThread(threadId: string | null, excludeEmailId: number): Company | undefined {
+  if (!threadId) return undefined;
+  const r = getDb()
+    .prepare(
+      `SELECT c.* FROM companies c
+         JOIN job_interactions ji ON ji.company_id = c.id
+         JOIN emails e ON e.id = ji.email_id
+        WHERE e.thread_id = @threadId AND e.id != @excludeEmailId AND c.dismissed_at IS NULL
+          AND (e.user_label = 1 OR e.classifier_version >= @version)
+        LIMIT 1`
+    )
+    .get({ threadId, excludeEmailId, version: CLASSIFIER_VERSION });
+  return r ? row<Company>(r) : undefined;
 }
 
 export function createCompany(data: {
@@ -260,13 +390,16 @@ export function createCompany(data: {
   domain?: string | null;
   logo_url?: string | null;
   current_status?: string;
+  role?: string | null;
+  notes?: string | null;
+  job_url?: string | null;
   first_interaction_at?: string;
   last_interaction_at?: string;
 }): Company {
   const result = getDb()
     .prepare(
-      `INSERT INTO companies (name, domain, logo_url, current_status, first_interaction_at, last_interaction_at)
-       VALUES (@name, @domain, @logo_url, @current_status, @first_interaction_at, @last_interaction_at)
+      `INSERT INTO companies (name, domain, logo_url, current_status, role, notes, job_url, first_interaction_at, last_interaction_at)
+       VALUES (@name, @domain, @logo_url, @current_status, @role, @notes, @job_url, @first_interaction_at, @last_interaction_at)
        RETURNING *`
     )
     .get({
@@ -274,99 +407,149 @@ export function createCompany(data: {
       domain: data.domain ?? null,
       logo_url: data.logo_url ?? null,
       current_status: data.current_status ?? 'applied',
+      role: data.role ?? null,
+      notes: data.notes ?? null,
+      job_url: data.job_url ?? null,
       first_interaction_at: data.first_interaction_at ?? null,
       last_interaction_at: data.last_interaction_at ?? null,
     });
   return row<Company>(result);
 }
 
-export function updateCompanyStatus(
-  id: number,
-  status: string,
-  lastInteractionAt: string
-): void {
-  // Only update if the new interaction is at least as recent as what is stored.
-  // This prevents an older email processed late from overwriting a newer status.
-  getDb()
-    .prepare(
-      `UPDATE companies
-          SET current_status = CASE WHEN status_override = 0 THEN @status ELSE current_status END,
-              last_interaction_at = @last_interaction_at,
-              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = @id
-          AND @last_interaction_at >= COALESCE(last_interaction_at, '')`
-    )
-    .run({ id, status, last_interaction_at: lastInteractionAt });
-}
+const NOW_SQL = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
 
 export function updateCompanyStatusManual(id: number, status: string): void {
   getDb()
     .prepare(
       `UPDATE companies
-          SET current_status = @status,
-              status_override = 1,
-              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+          SET current_status = @status, status_override = 1, status_override_at = ${NOW_SQL}, updated_at = ${NOW_SQL}
         WHERE id = @id`
     )
     .run({ id, status });
 }
 
-function syncCompanyStatus(companyId: number): void {
-  const latest = getDb()
-    .prepare(
-      `SELECT ji.status AS status,
-              COALESCE(e.received_at, ji.created_at) AS interaction_at
-         FROM job_interactions ji
-         JOIN emails e ON e.id = ji.email_id
-        WHERE ji.company_id = ?
-        ORDER BY COALESCE(e.received_at, ji.created_at) DESC
-        LIMIT 1`
-    )
-    .get(companyId) as { status?: string; interaction_at?: string } | undefined;
+export function updateCompany(
+  id: number,
+  data: Partial<Pick<Company, 'name' | 'domain' | 'role' | 'notes' | 'job_url' | 'logo_url'>>
+): Company | undefined {
+  const keys = Object.keys(data);
+  if (keys.length > 0) {
+    getDb()
+      .prepare(`UPDATE companies SET ${keys.map((k) => `${k} = @${k}`).join(', ')}, updated_at = ${NOW_SQL} WHERE id = @id`)
+      .run({ id, ...data });
+  }
+  return getCompanyById(id);
+}
 
-  if (!latest?.status || !latest.interaction_at) return;
+/**
+ * Recalculates stage and dates from the company's emails. A stage the user set
+ * by hand holds until a newer email moves the process on.
+ */
+export function recomputeCompany(id: number): void {
+  const company = getCompanyById(id);
+  if (!company) return;
+  const events = getInteractionsByCompany(id).map((i) => ({
+    status: i.status,
+    category: i.category,
+    role: i.role,
+    threadId: i.thread_id,
+    at: i.received_at ?? i.created_at,
+  }));
+  if (events.length === 0) return;
 
+  let status = deriveStatus(events);
+  let override = company.status_override;
+  if (override) {
+    const since = company.status_override_at;
+    const superseded = since !== null && events.some((e) => e.at > since && e.status !== 'applied' && e.status !== company.current_status);
+    if (superseded) override = 0;
+    else status = company.current_status as PipelineStatus;
+  }
+
+  const dates = events.map((e) => e.at).sort();
   getDb()
     .prepare(
       `UPDATE companies
-          SET current_status = CASE WHEN status_override = 0 THEN @status ELSE current_status END,
-              last_interaction_at = @interaction_at,
-              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        WHERE id = @id
-          AND @interaction_at >= COALESCE(last_interaction_at, '')`
+          SET current_status = @status, status_override = @override,
+              first_interaction_at = @first, last_interaction_at = @last, updated_at = ${NOW_SQL}
+        WHERE id = @id`
     )
-    .run({ id: companyId, status: latest.status, interaction_at: latest.interaction_at });
+    .run({ id, status, override, first: dates[0], last: dates[dates.length - 1] });
 }
 
-function syncAllCompanyStatuses(): void {
-  getDb().exec(
-    `UPDATE companies
-        SET current_status = CASE
-              WHEN status_override = 0 THEN (
-                SELECT ji.status
-                  FROM job_interactions ji
-                  JOIN emails e ON e.id = ji.email_id
-                 WHERE ji.company_id = companies.id
-                 ORDER BY COALESCE(e.received_at, ji.created_at) DESC
-                 LIMIT 1
-              )
-              ELSE current_status
-            END,
-            last_interaction_at = (
-              SELECT COALESCE(e.received_at, ji.created_at)
-                FROM job_interactions ji
-                JOIN emails e ON e.id = ji.email_id
-               WHERE ji.company_id = companies.id
-               ORDER BY COALESCE(e.received_at, ji.created_at) DESC
-               LIMIT 1
-            ),
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-      WHERE EXISTS (
-              SELECT 1
-                FROM job_interactions ji
-               WHERE ji.company_id = companies.id
-            )`
-  );
+function recomputeAllCompanies(): void {
+  for (const { id } of getDb().prepare(`SELECT id FROM companies`).all() as Array<{ id: number }>) recomputeCompany(id);
+}
+
+export function dismissCompany(id: number, by: 'user' | 'auto'): void {
+  getDb().prepare(`UPDATE companies SET dismissed_at = ${NOW_SQL}, dismissed_by = @by WHERE id = @id`).run({ id, by });
+}
+
+export function restoreCompany(id: number): void {
+  getDb().prepare(`UPDATE companies SET dismissed_at = NULL, dismissed_by = NULL WHERE id = ?`).run(id);
+}
+
+/** Something the user added by hand means the company stays, whatever the emails say. */
+export function isCuratedCompany(id: number): boolean {
+  const r = getDb()
+    .prepare(
+      `SELECT (c.status_override = 1
+               OR COALESCE(c.role, c.notes, c.job_url) IS NOT NULL
+               OR EXISTS (SELECT 1 FROM company_contacts WHERE company_id = c.id)
+               OR EXISTS (SELECT 1 FROM leads WHERE converted_company_id = c.id)
+               OR EXISTS (SELECT 1 FROM job_interactions ji JOIN emails e ON e.id = ji.email_id
+                           WHERE ji.company_id = c.id AND e.user_label = 1)) AS curated
+         FROM companies c WHERE c.id = ?`
+    )
+    .get(id) as { curated: number } | undefined;
+  return r?.curated === 1;
+}
+
+/** Hides a company that was only ever backed by emails which are now gone. */
+export function dismissIfEmpty(id: number): boolean {
+  const { n } = getDb().prepare(`SELECT COUNT(*) AS n FROM job_interactions WHERE company_id = ?`).get(id) as { n: number };
+  if (n > 0 || isCuratedCompany(id)) return false;
+  dismissCompany(id, 'auto');
+  return true;
+}
+
+/** Moves everything from one company into another and deletes the empty one. */
+export function mergeCompanies(fromId: number, intoId: number): void {
+  transaction(() => {
+    const db = getDb();
+    const from = getCompanyById(fromId);
+    const into = getCompanyById(intoId);
+    if (!from || !into) throw new Error('Company not found');
+    db.prepare(`UPDATE job_interactions SET company_id = ? WHERE company_id = ?`).run(intoId, fromId);
+    db.prepare(`UPDATE company_contacts SET company_id = ? WHERE company_id = ?`).run(intoId, fromId);
+    db.prepare(`UPDATE leads SET converted_company_id = ? WHERE converted_company_id = ?`).run(intoId, fromId);
+    db.prepare(`DELETE FROM companies WHERE id = ?`).run(fromId);
+    updateCompany(intoId, {
+      domain: into.domain ?? from.domain,
+      logo_url: into.logo_url ?? from.logo_url,
+      role: into.role ?? from.role,
+      job_url: into.job_url ?? from.job_url,
+      notes: [into.notes, from.notes].filter(Boolean).join('\n\n') || null,
+    });
+    recomputeCompany(intoId);
+  });
+}
+
+/**
+ * Older versions stored the platform's domain (greenhouse-mail.io, gmail.com…)
+ * on companies, which merged unrelated employers. Clears those.
+ */
+export function clearSharedCompanyDomains(): number {
+  const db = getDb();
+  let cleared = 0;
+  for (const c of rows<Company>(db.prepare(`SELECT * FROM companies WHERE domain IS NOT NULL`).all())) {
+    const reg = registrableDomain(c.domain);
+    if (!isSharedDomain(reg)) continue;
+    if (normalizeCompanyName(reg!.split('.')[0]).startsWith(normalizeCompanyName(c.name))) continue; // e.g. a job at Greenhouse
+    db.prepare(`UPDATE companies SET domain = NULL, logo_url = NULL WHERE id = ?`).run(c.id);
+    cleared++;
+  }
+  return cleared;
 }
 
 export function deleteCompany(id: number): boolean {
@@ -388,13 +571,6 @@ export function updateCompanyLogo(id: number, logoUrl: string): void {
 }
 
 // ─── Emails ───────────────────────────────────────────────────────────────────
-
-export function emailProcessed(gmailMessageId: string): boolean {
-  const r = getDb()
-    .prepare(`SELECT processed_flag FROM emails WHERE gmail_message_id = ?`)
-    .get(gmailMessageId) as { processed_flag: number } | undefined;
-  return !!r && r.processed_flag === 1;
-}
 
 export function getEmailByGmailMessageId(gmailMessageId: string): Email | undefined {
   const r = getDb()
@@ -452,48 +628,134 @@ export function upsertEmail(data: {
   return row<Email>(result);
 }
 
-export function markEmailInitialClassification(
+/** Records the final verdict for an email and marks it processed. */
+export function saveEmailDecision(
   id: number,
-  isJobRelated: boolean,
-  confidence: number
+  d: {
+    isJob: boolean;
+    category?: EmailCategory | null;
+    confidence?: number | null;
+    analysisJson?: string | null;
+    reason: string;
+    reviewState?: ReviewState | null;
+    classifierVersion: number;
+  }
 ): void {
   getDb()
     .prepare(
       `UPDATE emails
-          SET initial_is_job_related = @initial_is_job_related,
-              initial_classification_confidence = @initial_classification_confidence
+          SET is_job_related = @is_job, category = @category, final_classification_confidence = @confidence,
+              analysis_json = @analysis, decision_reason = @reason, review_state = @review_state,
+              classifier_version = @version, processed_flag = 1
         WHERE id = @id`
     )
     .run({
       id,
-      initial_is_job_related: isJobRelated ? 1 : 0,
-      initial_classification_confidence: confidence,
+      is_job: d.isJob ? 1 : 0,
+      category: d.category ?? null,
+      confidence: d.confidence ?? null,
+      analysis: d.analysisJson ?? null,
+      reason: d.reason.slice(0, 400),
+      review_state: d.reviewState ?? null,
+      version: d.classifierVersion,
     });
 }
 
-export function markEmailFinalClassification(
-  id: number,
-  isJobRelated: boolean,
-  confidence: number
-): void {
+/** The user's own verdict. null clears it and puts the email back in review. */
+export function labelEmail(id: number, isJob: boolean | null): void {
   getDb()
     .prepare(
       `UPDATE emails
-          SET is_job_related = @is_job_related,
-              final_classification_confidence = @final_classification_confidence
+          SET user_label = @label, labelled_at = ${NOW_SQL}, review_state = @state,
+              is_job_related = @is_job, processed_flag = 1
         WHERE id = @id`
     )
     .run({
       id,
-      is_job_related: isJobRelated ? 1 : 0,
-      final_classification_confidence: confidence,
+      label: isJob === null ? null : isJob ? 1 : 0,
+      state: isJob === null ? 'pending' : isJob ? 'accepted' : 'rejected',
+      is_job: isJob ? 1 : 0,
     });
 }
 
-export function markEmailProcessed(id: number): void {
-  getDb()
-    .prepare(`UPDATE emails SET processed_flag = 1 WHERE id = ?`)
-    .run(id);
+export function listReviewEmails(kind: 'pending' | 'filtered', limit = 100): Email[] {
+  // "Filtered" shows only near misses: mail that got as far as full analysis.
+  const where =
+    kind === 'pending'
+      ? `review_state = 'pending'`
+      : `is_job_related = 0 AND COALESCE(review_state, '') != 'pending' AND (analysis_json IS NOT NULL OR user_label = 0)`;
+  return rows<Email>(
+    getDb().prepare(`SELECT * FROM emails WHERE ${where} ORDER BY received_at DESC LIMIT ?`).all(limit)
+  );
+}
+
+export function countPendingReviews(): number {
+  return (getDb().prepare(`SELECT COUNT(*) AS n FROM emails WHERE review_state = 'pending'`).get() as { n: number }).n;
+}
+
+export function listCorrections(limit = 10): Array<{ subject: string | null; from_address: string | null; user_label: number }> {
+  return rows(
+    getDb()
+      .prepare(
+        `SELECT subject, from_address, user_label FROM emails
+          WHERE user_label IS NOT NULL ORDER BY labelled_at DESC LIMIT ?`
+      )
+      .all(limit)
+  );
+}
+
+/** Tracked emails judged by an older classifier that the user hasn't confirmed. */
+export function listEmailsToRecheck(version: number): Email[] {
+  return rows<Email>(
+    getDb()
+      .prepare(
+        `SELECT e.* FROM emails e JOIN job_interactions ji ON ji.email_id = e.id
+          WHERE e.user_label IS NULL AND COALESCE(e.classifier_version, 0) < ?
+          ORDER BY e.received_at ASC`
+      )
+      .all(version)
+  );
+}
+
+/** Older versions discarded all LinkedIn mail, real application receipts included. */
+export function requeueLinkedInApplications(version: number): number {
+  const r = getDb()
+    .prepare(
+      `UPDATE emails SET processed_flag = 0, is_job_related = NULL
+        WHERE from_address LIKE '%linkedin.com%' AND is_job_related = 0 AND user_label IS NULL
+          AND COALESCE(classifier_version, 0) < ?
+          AND (subject LIKE '%your application%' OR subject LIKE '%application was sent%')`
+    )
+    .run(version) as { changes: number };
+  return Number(r.changes);
+}
+
+// ─── Blocked senders ──────────────────────────────────────────────────────────
+
+export interface BlockedSender {
+  address: string;
+  company_id: number | null;
+  created_at: string;
+}
+
+export function listBlockedSenders(): BlockedSender[] {
+  return rows<BlockedSender>(getDb().prepare(`SELECT * FROM blocked_senders ORDER BY created_at DESC`).all());
+}
+
+export function isBlockedSender(address: string | null): boolean {
+  return !!address && !!getDb().prepare(`SELECT 1 FROM blocked_senders WHERE address = ?`).get(address);
+}
+
+export function blockSender(address: string, companyId: number | null = null): void {
+  getDb().prepare(`INSERT OR IGNORE INTO blocked_senders (address, company_id) VALUES (?, ?)`).run(address, companyId);
+}
+
+export function unblockSender(address: string): boolean {
+  return Number(getDb().prepare(`DELETE FROM blocked_senders WHERE address = ?`).run(address).changes) > 0;
+}
+
+export function unblockCompanySenders(companyId: number): void {
+  getDb().prepare(`DELETE FROM blocked_senders WHERE company_id = ?`).run(companyId);
 }
 
 export function getEmailById(id: number): Email | undefined {
@@ -521,16 +783,17 @@ export function createJobInteraction(data: {
   company_id: number;
   email_id: number;
   role?: string | null;
-  status: string;
+  status: PipelineStatus;
+  category?: EmailCategory | null;
   extracted_confidence?: number | null;
-  raw_extraction_json?: string | null;
 }): JobInteraction {
   const result = getDb()
     .prepare(
-      `INSERT OR IGNORE INTO job_interactions
-         (company_id, email_id, role, status, extracted_confidence, raw_extraction_json)
-       VALUES
-         (@company_id, @email_id, @role, @status, @extracted_confidence, @raw_extraction_json)
+      `INSERT INTO job_interactions (company_id, email_id, role, status, category, extracted_confidence)
+       VALUES (@company_id, @email_id, @role, @status, @category, @extracted_confidence)
+       ON CONFLICT(email_id) DO UPDATE SET
+         company_id = excluded.company_id, role = excluded.role, status = excluded.status,
+         category = excluded.category, extracted_confidence = excluded.extracted_confidence
        RETURNING *`
     )
     .get({
@@ -538,17 +801,19 @@ export function createJobInteraction(data: {
       email_id: data.email_id,
       role: data.role ?? null,
       status: data.status,
+      category: data.category ?? null,
       extracted_confidence: data.extracted_confidence ?? null,
-      raw_extraction_json: data.raw_extraction_json ?? null,
     });
   return row<JobInteraction>(result);
 }
 
-export function jobInteractionExistsForEmail(emailId: number): boolean {
-  const r = getDb()
-    .prepare(`SELECT 1 AS ok FROM job_interactions WHERE email_id = ? LIMIT 1`)
-    .get(emailId) as { ok: number } | undefined;
-  return !!r;
+export function getInteractionByEmail(emailId: number): JobInteraction | undefined {
+  const r = getDb().prepare(`SELECT * FROM job_interactions WHERE email_id = ?`).get(emailId);
+  return r ? row<JobInteraction>(r) : undefined;
+}
+
+export function deleteInteractionByEmail(emailId: number): void {
+  getDb().prepare(`DELETE FROM job_interactions WHERE email_id = ?`).run(emailId);
 }
 
 export function getInteractionsByCompany(
@@ -558,7 +823,8 @@ export function getInteractionsByCompany(
     getDb()
       .prepare(
         `SELECT ji.*,
-                e.subject, e.snippet, e.from_address, e.from_name, e.received_at
+                e.subject, e.snippet, e.from_address, e.from_name, e.received_at,
+                e.gmail_message_id, e.thread_id, e.decision_reason
            FROM job_interactions ji
            JOIN emails e ON e.id = ji.email_id
           WHERE ji.company_id = ?
@@ -570,7 +836,7 @@ export function getInteractionsByCompany(
 
 // ─── Scan Runs ────────────────────────────────────────────────────────────────
 
-export function createScanRun(scanType: 'historical' | 'incremental'): ScanRun {
+export function createScanRun(scanType: 'historical' | 'incremental' | 'recheck'): ScanRun {
   const result = getDb()
     .prepare(
       `INSERT INTO scan_runs (started_at, scan_type, status)
@@ -626,6 +892,15 @@ export function getActiveScanRun(): ScanRun | undefined {
     .prepare(`SELECT * FROM scan_runs WHERE status = 'running' ORDER BY started_at DESC LIMIT 1`)
     .get();
   return r ? row<ScanRun>(r) : undefined;
+}
+
+/** A run still marked running at boot was cut off by a restart. */
+export function failInterruptedScanRuns(): void {
+  getDb().exec(
+    `UPDATE scan_runs SET status = 'failed', error_message = 'Interrupted by a server restart',
+            finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+      WHERE status = 'running'`
+  );
 }
 
 export function listScanRuns(limit = 20): ScanRun[] {
@@ -764,14 +1039,11 @@ export function getLeadByConvertedCompanyId(companyId: number): Lead | undefined
 }
 
 export function findLeadByCompanyName(name: string): Lead | undefined {
-  const exact = getDb()
-    .prepare(`SELECT * FROM leads WHERE lower(company_name) = lower(?) AND status != 'converted' LIMIT 1`)
-    .get(name);
-  if (exact) return row<Lead>(exact);
-  const like = getDb()
-    .prepare(`SELECT * FROM leads WHERE lower(company_name) LIKE lower(?) AND status != 'converted' LIMIT 1`)
-    .get(`%${name}%`);
-  return like ? row<Lead>(like) : undefined;
+  const target = normalizeCompanyName(name);
+  if (!target) return undefined;
+  return rows<Lead>(getDb().prepare(`SELECT * FROM leads WHERE status != 'converted'`).all()).find(
+    (l) => normalizeCompanyName(l.company_name) === target
+  );
 }
 
 export function createLead(data: {

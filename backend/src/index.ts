@@ -2,12 +2,13 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import { logger } from './utils/logger';
-import { getDb } from './db';
+import { failInterruptedScanRuns, getDb } from './db';
 import { startScheduler } from './jobs/scheduler';
 import authRouter from './routes/auth';
 import companiesRouter from './routes/companies';
 import scanRouter from './routes/scan';
 import leadsRouter from './routes/leads';
+import reviewRouter from './routes/review';
 import subscriptionsRouter from './routes/subscriptions';
 import { errorHandler, notFoundHandler } from './middleware/error';
 import { openAIService } from './services/openai.service';
@@ -43,6 +44,7 @@ app.use('/auth', authRouter);
 app.use('/api/companies', companiesRouter);
 app.use('/api/scan', scanRouter);
 app.use('/api/leads', leadsRouter);
+app.use('/api/review', reviewRouter);
 app.use('/api/subscriptions', subscriptionsRouter);
 
 // ─── Error Handling ───────────────────────────────────────────────────────────
@@ -59,6 +61,7 @@ function main(): void {
 
   // Initialize database (creates schema if missing)
   getDb();
+  failInterruptedScanRuns();
 
   app.listen(PORT, () => {
     logger.info(`HireTrack backend running on ${BACKEND_PUBLIC_URL}`);
