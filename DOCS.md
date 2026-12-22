@@ -81,10 +81,13 @@ HireTrack/
 │   │   │   ├── auth.ts       # Google OAuth2 routes
 │   │   │   ├── companies.ts  # Company CRUD + contacts
 │   │   │   ├── leads.ts      # Lead CRUD + moves + contacts
-│   │   │   └── scan.ts       # Scan trigger + status
+│   │   │   ├── review.ts     # Review queue, filtered mail, blocked senders
+│   │   │   └── scan.ts       # Scan trigger, re-check + status
 │   │   ├── services/
 │   │   │   ├── gmail.service.ts    # Gmail OAuth2 + message fetching
-│   │   │   ├── openai.service.ts   # AI classification + extraction
+│   │   │   ├── job-signals.ts      # Detection rules + checks (pure)
+│   │   │   ├── pipeline-status.ts  # Stage from history (pure)
+│   │   │   ├── openai.service.ts   # AI triage + analysis
 │   │   │   ├── scanner.service.ts  # Pipeline orchestration
 │   │   │   ├── company.service.ts  # Company dedup + aggregation
 │   │   │   └── logo.service.ts     # Logo URL resolution + cache
@@ -101,7 +104,7 @@ HireTrack/
 └── frontend/
     ├── app/
     │   ├── layout.tsx         # Root layout (Sidebar + main content)
-    │   ├── page.tsx           # Dashboard (/)
+    │   ├── page.tsx           # Applications (/)
     │   ├── leads/
     │   │   ├── page.tsx       # Leads list (/leads)
     │   │   └── [id]/
@@ -109,23 +112,26 @@ HireTrack/
     │   ├── companies/
     │   │   └── [id]/
     │   │       └── page.tsx   # Company detail (/companies/:id)
+    │   ├── review/
+    │   │   └── page.tsx       # Review (/review)
     │   ├── scan/
-    │   │   └── page.tsx       # Scan monitor (/scan)
+    │   │   └── page.tsx       # Sync (/scan)
     │   └── quick-lead/
     │       └── page.tsx       # Quick add lead (/quick-lead)
     ├── components/
     │   ├── Sidebar.tsx
-    │   ├── CompanyCard.tsx
-    │   ├── StatusBadge.tsx
-    │   ├── StatusSelect.tsx
-    │   ├── Timeline.tsx
+    │   ├── Track.tsx
+    │   ├── ApplicationForm.tsx
+    │   ├── LeadFromLink.tsx
+    │   ├── LeadOrigin.tsx
     │   ├── LeadForm.tsx
     │   ├── LeadStatusBadge.tsx
     │   ├── LeadMoveTimeline.tsx
     │   ├── ContactsPanel.tsx
     │   ├── CompanyContactsPanel.tsx
-    │   └── ScanProgressPanel.tsx
+    │   └── ui/                # Menu, Toast, ConfirmDialog, StageControl, CompanyLogo, Icon
     └── lib/
+        ├── stages.ts          # Stage names, colours, wording
         ├── types.ts           # Shared TypeScript interfaces
         └── api.ts             # API base URL + fetch helpers
 ```
@@ -167,19 +173,19 @@ On first launch, visit the dashboard and click "Connect Gmail" to complete OAuth
 
 ### Pages & Routes
 
-#### `/` — Dashboard
-- Lists all companies with application status, interaction count, and logo
-- Filter by status (`applied` / `rejected` / `offer`)
-- Search by company name
-- Delete companies
-- Links to company detail pages
+#### `/` — Applications
+- Every application on one shared timeline, grouped by stage; a dotted line shows how long it has been silent
+- Filters: open, gone quiet (14 days without an email), closed, all; `/` focuses search
+- Row menu: move stage, "Not a job application", remove; each can be undone
+- Add an application by hand
 
-#### `/leads` — Lead List
-- Lists all leads with status badge, role, company, and move count
-- Filter by lead status
-- Create new lead (inline form via `LeadForm`)
-- Delete leads
-- Links to lead detail pages
+#### `/review` — Review
+- Needs you: unsure emails with the quote and the reason; add, save as lead, or mark as not a job
+- Filtered out, Removed and Blocked senders: see and reverse what was hidden
+
+#### `/leads` — Leads
+- Jobs not applied to yet; filter, search, change status, "I applied" moves it to Applications
+- Add from a job link or by hand
 
 #### `/leads/:id` — Lead Detail
 - Edit all lead fields (company, role, URL, contact, status, notes)
@@ -188,22 +194,15 @@ On first launch, visit the dashboard and click "Connect Gmail" to complete OAuth
 - Convert lead to company (creates Company entry, sets status=`converted`)
 
 #### `/companies/:id` — Company Detail
-- Shows company info, logo, current status
-- Manual status override via `StatusSelect`
-- `Timeline`: chronological list of job-related emails for this company
-- `CompanyContactsPanel`: contacts extracted from emails
-- Source lead info panel (if this company came from a lead)
+- Set the stage; edit name, role, website, job link and notes; merge duplicates
+- Emails newest first, each with the quote that proves it, a Gmail link and "Not my application"
+- Contacts, and the lead it started from
 
-#### `/scan` — Scan Monitor
-- `ScanProgressPanel`: progress bar (historical %), email counts, run stats
-- Run history table (paginated)
-- Manual scan trigger (historical or incremental)
-- Auth status indicator (Gmail connected / not connected)
+#### `/scan` — Sync
+- Check for new emails, re-check tracked ones, reconnect Gmail, past scans
 
-#### `/quick-lead` — Quick Add Lead
-- Input a job URL → AI extracts company name and role
-- Pre-fills the `LeadForm` with extracted data
-- Saves as a new lead and redirects to lead detail
+#### `/quick-lead` — Add a lead from a link
+- The same form as "Add from link" on Leads, at its own address for bookmarking
 
 ---
 
@@ -211,17 +210,17 @@ On first launch, visit the dashboard and click "Connect Gmail" to complete OAuth
 
 | Component | File | Description |
 |-----------|------|-------------|
-| `Sidebar` | `components/Sidebar.tsx` | Left-nav with 4 main routes; Gmail reconnect link when not authenticated |
-| `CompanyCard` | `components/CompanyCard.tsx` | Single row in company list: logo, name, status badge, interaction count, delete button |
-| `StatusBadge` | `components/StatusBadge.tsx` | Color-coded pill: `applied` (blue), `rejected` (red), `offer` (green) |
-| `StatusSelect` | `components/StatusSelect.tsx` | Dropdown to manually override company status; calls `PATCH /api/companies/:id/status` |
-| `Timeline` | `components/Timeline.tsx` | Renders job interaction emails in chronological order per company |
+| `Sidebar` | `components/Sidebar.tsx` | Sidebar on desktop, tab bar on phones; review count |
+| `Track` | `components/Track.tsx` | One application drawn on the shared time axis |
+| `ApplicationForm` | `components/ApplicationForm.tsx` | Add or edit an application |
+| `LeadFromLink` | `components/LeadFromLink.tsx` | Paste a job link, check the details, save |
+| `LeadOrigin` | `components/LeadOrigin.tsx` | The lead an application grew out of |
+| `StageControl`, `Menu`, `Toast`, `ConfirmDialog` | `components/ui/` | Shared controls |
 | `LeadForm` | `components/LeadForm.tsx` | Create/edit lead fields: company, role, URL, contact person, source, dates, status, notes |
 | `LeadStatusBadge` | `components/LeadStatusBadge.tsx` | Color-coded pill for lead statuses |
 | `LeadMoveTimeline` | `components/LeadMoveTimeline.tsx` | Chronological log of user actions on a lead (add/delete moves) |
 | `ContactsPanel` | `components/ContactsPanel.tsx` | Lead outreach contacts: add, edit, delete, track contact status |
 | `CompanyContactsPanel` | `components/CompanyContactsPanel.tsx` | Company contacts extracted from emails; add/edit/delete manually |
-| `ScanProgressPanel` | `components/ScanProgressPanel.tsx` | Progress bar, scan stats, run history, manual trigger button |
 
 ---
 
@@ -247,90 +246,7 @@ useSWR('/api/scan/status', fetcher, { refreshInterval: interval })
 
 ### Types & Interfaces
 
-Defined in `frontend/lib/types.ts`:
-
-```typescript
-type ApplicationStatus = 'applied' | 'rejected' | 'offer'
-type LeadStatus = 'researching' | 'contacted' | 'waiting_response' | 'preparing_to_apply' | 'applied' | 'converted'
-type ContactStatus = 'identified' | 'connected' | 'messaged' | 'replied' | 'referred'
-type LeadSource = 'linkedin' | 'email' | 'referral' | 'event' | 'other'
-
-interface Company {
-  id: number
-  name: string
-  domain: string | null
-  logo_url: string | null
-  current_status: ApplicationStatus
-  first_interaction_at: string
-  last_interaction_at: string
-  interaction_count: number
-}
-
-interface Lead {
-  id: number
-  company_name: string
-  role: string | null
-  job_url: string | null
-  contact_person: string | null
-  contact_source: LeadSource | null
-  date_first_contacted: string | null
-  status: LeadStatus
-  notes: string | null
-  converted_company_id: number | null
-  move_count: number
-}
-
-interface LeadMove {
-  id: number
-  lead_id: number
-  date: string
-  description: string
-  person_contacted: string | null
-  link: string | null
-}
-
-interface LeadContact {
-  id: number
-  lead_id: number
-  name: string
-  role: string | null
-  linkedin_url: string | null
-  status: ContactStatus
-  notes: string | null
-}
-
-interface CompanyContact {
-  id: number
-  company_id: number
-  name: string
-  role: string | null
-  linkedin_url: string | null
-  notes: string | null
-}
-
-interface JobInteraction {
-  id: number
-  company_id: number
-  email_id: number
-  role: string | null
-  status: ApplicationStatus
-  extracted_confidence: number
-  // Joined from emails:
-  subject: string
-  snippet: string
-  from_address: string
-  from_name: string | null
-  received_at: string
-}
-
-interface ScanStatus {
-  syncState: SyncState
-  activeRun: ScanRun | null
-  progressPercent: number
-  isRunning: boolean
-  recentRuns: ScanRun[]
-}
-```
+See `frontend/lib/types.ts`. Stage names, colours and event wording are in `frontend/lib/stages.ts`.
 
 ---
 
@@ -348,9 +264,14 @@ interface ScanStatus {
 #### Companies
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/companies` | List all companies with interaction counts |
+| GET | `/api/companies` | Applications with their events; `?dismissed=1` for removed ones |
+| POST | `/api/companies` | Add by hand; 409 if it already exists |
 | GET | `/api/companies/:id` | Company detail + interactions + contacts + source lead |
-| PATCH | `/api/companies/:id/status` | Manually set status + `status_override=1` |
+| PATCH | `/api/companies/:id` | Edit name, role, domain, job link, notes |
+| PATCH | `/api/companies/:id/status` | Set the stage by hand |
+| POST | `/api/companies/:id/dismiss` | Remove from the list; `{ not_a_job: true }` also teaches the detector |
+| POST | `/api/companies/:id/restore` | Bring it back |
+| POST | `/api/companies/:id/merge` | Merge into `{ into: id }` |
 | PATCH | `/api/companies/:id/lead` | Update source lead fields (role, contact, notes) |
 | DELETE | `/api/companies/:id` | Delete company and all related data |
 | POST | `/api/companies/extract-linkedin` | AI-extract profile info from LinkedIn URL |
@@ -358,6 +279,17 @@ interface ScanStatus {
 | POST | `/api/companies/:id/contacts` | Create company contact |
 | PATCH | `/api/companies/:id/contacts/:contactId` | Update company contact |
 | DELETE | `/api/companies/:id/contacts/:contactId` | Delete company contact |
+
+#### Review
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/review` | `{ pending, filtered, blocked }` |
+| POST | `/api/review/:id/accept` | Track the email (`company_name`, `role`, `status`) |
+| POST | `/api/review/:id/reject` | Not a job |
+| POST | `/api/review/:id/reset` | Back to the queue |
+| POST | `/api/review/:id/lead` | Save as a lead |
+| POST | `/api/review/blocked` | Block an address |
+| DELETE | `/api/review/blocked/:address` | Unblock it |
 
 #### Leads
 | Method | Path | Description |
@@ -382,6 +314,7 @@ interface ScanStatus {
 |--------|------|-------------|
 | GET | `/api/scan/status` | Current progress, active run, recent history |
 | POST | `/api/scan/trigger` | Manually trigger scan (`{ type: 'historical' \| 'incremental' }`) |
+| POST | `/api/scan/recheck` | Re-check the emails already tracked |
 | GET | `/api/scan/runs` | Paginated scan run history |
 
 ---
@@ -395,24 +328,20 @@ interface ScanStatus {
 - `parseEmailBody(payload)` → decodes base64 body parts (plain text preference)
 - `isAuthenticated()` → checks if tokens exist
 
+#### `job-signals.ts` and `pipeline-status.ts`
+- Pure functions, no I/O: `screenEmail()` (rules before any AI), `decide()` (checks after it), `deriveStatus()` (stage)
+
 #### `openai.service.ts`
-- `classifyEmail(subject, snippet, from)` → Stage 1: `{ is_job_related, confidence }`
-- `extractJobInfo(body)` → Stage 2: `{ companyName, companyDomain, jobRole, status, confidence }`
-- `extractFromJobUrl(url)` → Fetches page content + AI-extracts company/role
-- `extractLinkedInProfile(url)` → Parses LinkedIn profile for contact info
+- `triage(email)` → could this be about an application?
+- `analyzeEmail(email, corrections)` → category, company, role, quote, confidence
+- Lead helpers: company and role from a job page, profile details from LinkedIn
 
 #### `scanner.service.ts`
-- `runHistoricalScan()` → scans all emails since `SCAN_START_DATE` (paginated)
-- `runIncrementalScan()` → scans emails since `last_scanned_after`
-- `isCurrentlyRunning()` → flag preventing concurrent scans
-- Pipeline per email: classify → extract → dedup company → create interaction → cache logo
-- Crash recovery: marks stale `running` scan_run as `failed` on startup
+- Historical, incremental and re-check runs, one at a time; failed reads are retried on the next scan
 
 #### `company.service.ts`
-- `deduplicateCompany(domain, name)` → find-or-create company record
-- Priority: exact domain match → AI domain match → fuzzy name match → create new
-- After creating a new company, automatically checks for a matching non-converted lead (by name). If found: migrates its contacts to company contacts, then deletes the lead.
-- `inferStatus(interactions)` → compute `current_status` from all interactions
+- `match()`, `record()`: find or create the employer and add the email
+- `acceptEmail()`, `rejectEmail()`, `resetEmail()`, `dismiss()`, `restore()`: your corrections
 
 #### `logo.service.ts`
 - `resolveLogoUrl(domain)` → background logo resolution with `logo_cache` table
@@ -449,8 +378,11 @@ sleep(ms)                                // Promisified setTimeout
 | `name` | TEXT NOT NULL | Company display name |
 | `domain` | TEXT UNIQUE | Email domain; NULL if unknown |
 | `logo_url` | TEXT | Resolved logo URL |
-| `current_status` | TEXT | `applied` \| `rejected` \| `offer` |
-| `status_override` | INTEGER | `1` = manually set, skip auto-update |
+| `current_status` | TEXT | `applied` \| `interviewing` \| `offer` \| `rejected` |
+| `status_override` | INTEGER | `1` = set by you; holds until a newer email |
+| `status_override_at` | TEXT | When you set it |
+| `role`, `notes`, `job_url` | TEXT | Your own details |
+| `dismissed_at`, `dismissed_by` | TEXT | Hidden from the list, by `user` or `auto` |
 | `first_interaction_at` | TEXT | ISO timestamp |
 | `last_interaction_at` | TEXT | ISO timestamp |
 
@@ -472,6 +404,12 @@ sleep(ms)                                // Promisified setTimeout
 | `initial_classification_confidence` | REAL | Stage 1 confidence |
 | `is_job_related` | INTEGER | Final classification |
 | `final_classification_confidence` | REAL | Final confidence |
+| `category` | TEXT | What the email is |
+| `analysis_json` | TEXT | The AI's full answer |
+| `decision_reason` | TEXT | Why it was kept or dropped |
+| `review_state` | TEXT | Set while it waits for you |
+| `user_label` | INTEGER | Your verdict: `1` job, `0` not |
+| `classifier_version` | INTEGER | Version that judged it |
 
 #### `job_interactions`
 | Column | Type | Notes |
@@ -480,7 +418,7 @@ sleep(ms)                                // Promisified setTimeout
 | `company_id` | INTEGER FK | → `companies.id` |
 | `email_id` | INTEGER FK UNIQUE | → `emails.id` |
 | `role` | TEXT | Extracted job role |
-| `status` | TEXT | `applied` \| `rejected` \| `offer` |
+| `status` | TEXT | `applied` \| `interviewing` \| `offer` \| `rejected` |
 | `extracted_confidence` | REAL | AI confidence score |
 | `raw_extraction_json` | TEXT | Full AI response JSON |
 
@@ -493,7 +431,7 @@ sleep(ms)                                // Promisified setTimeout
 | `status` | TEXT | `running` \| `completed` \| `failed` |
 | `emails_scanned` | INTEGER | |
 | `job_emails_detected` | INTEGER | |
-| `scan_type` | TEXT | `historical` \| `incremental` |
+| `scan_type` | TEXT | `historical` \| `incremental` \| `recheck` |
 | `error_message` | TEXT | Set on failure |
 
 #### `sync_state` (single row, id=1)
@@ -583,52 +521,57 @@ User → GET /auth/google
 
 ## Email Processing Pipeline
 
-### Overview
+```
+new Gmail message
+   │  already judged? → skip (an email is judged once, never re-rolled)
+   ▼
+[1] Rules          screenEmail(): blocked senders, job alerts, tools, newsletters → out, no AI call
+   ▼
+[2] Triage         cheap AI question on subject + preview: could this be about my application?
+   ▼
+[3] Analysis       AI reads the whole email → category, company, role, a word-for-word quote, confidence
+   ▼
+[4] Checks         decide(): is the quote really in the email? is the company named in it?
+   │               is the mailbox owner the candidate? is it confident enough?
+   ├── track   → added to Applications
+   ├── review  → waits on the Review page for you
+   └── drop    → listed under Review → Filtered out, with the reason
+```
 
+- Only `application_received`, `application_update`, `assessment`, `interview`, `offer` and `rejection` can be
+  tracked. Recruiter messages go to Review, where they can be saved as leads.
+- A read that fails (network, rate limit) is retried on the next scan.
+- Rules, categories and thresholds are in `backend/src/services/job-signals.ts`.
+
+**Learning from corrections.** "Not a job application" hides the company and blocks its sender, unless that address
+also sends mail for applications you kept or belongs to a shared hiring platform. Recent corrections are also given to
+the AI as examples. Everything can be undone from Review.
+
+**Upgrades.** `CLASSIFIER_VERSION` marks which version judged an email. When it goes up, the next scan first re-checks
+the emails that are already tracked and hides companies that no longer qualify. Anything you confirmed or edited is kept,
+and hidden companies can be restored from Review → Removed.
+
+**When you find a mistake**, add it to `backend/test/fixtures.ts`, then:
+
+```bash
+cd backend
+npm test        # rules and full scans against a temporary database, no network
+npm run eval    # the same emails through the live AI (needs OPENAI_API_KEY)
 ```
-Gmail Inbox
-    │
-    ▼
-[1] List messages (batches of 25, paginated)
-    │
-    ▼
-[2] Skip if gmail_message_id already in DB
-    │
-    ▼
-[3] Fetch full message from Gmail API
-    │
-    ▼
-[4] Upsert to emails table
-    │
-    ▼
-[5] Stage 1 Classification (snippet + subject + from)
-    OpenAI gpt-4o-mini → { is_job_related, confidence }
-    │
-    ├── NOT job-related → mark processed_flag=1, skip
-    │
-    ▼
-[6] Stage 2 Extraction (full body)
-    OpenAI gpt-4o-mini → { companyName, domain, jobRole, status, confidence }
-    │
-    ▼
-[7] Company Dedup
-    1. Exact domain match in companies table?
-    2. AI-extracted domain match?
-    3. Fuzzy name match (LIKE)?
-    4. Create new company
-    │
-    ▼
-[8] Resolve logo in background (logo_cache)
-    │
-    ▼
-[9] Create job_interaction record
-    │
-    ▼
-[10] Update company.current_status (skip if status_override=1)
-    │
-    ▼
-[11] Mark processed_flag=1
-```
+
+### Company Matching
+
+1. An earlier verified email in the same Gmail thread
+2. The employer's own domain (never a shared one such as greenhouse.io, linkedin.com or gmail.com)
+3. The company name, ignoring case and suffixes such as Inc or Ltd
+4. Otherwise a new company, which requires a real company name
+
+Two entries for one employer can be merged from the company page. A matching lead is linked, not deleted.
+
+### Stage Logic
+
+The stage comes from the whole history of each role, not just the latest email, so a late "we received your application"
+can't undo an interview. A stage you set by hand holds until a newer email moves the application on.
 
 ### Scan Modes
 
@@ -644,10 +587,10 @@ Gmail Inbox
 ### Non-Job Sender Filtering
 Configured via `.env`:
 ```
-NON_JOB_SENDERS=jobs-listings@linkedin.com,...
-NON_JOB_SENDER_DOMAINS=linkedin.com,aiapply.co,...
+NON_JOB_SENDERS=news@example.com
+NON_JOB_SENDER_DOMAINS=example.com
 ```
-These are filtered before Stage 1 classification to skip digest/automated emails.
+These are dropped before any AI call. Leave `linkedin.com` out: LinkedIn's application receipts are tracked, and its job alerts are already filtered by the rules.
 
 ---
 
@@ -666,6 +609,10 @@ GOOGLE_REDIRECT_URI=http://localhost:3001/auth/callback
 
 # OpenAI
 OPENAI_API_KEY=sk-...
+OPENAI_MODEL=gpt-4o-mini             # Optional
+
+# Storage
+HIRETRACK_DATA_DIR=                  # Optional; default backend/data
 
 # Scanning
 SCAN_START_DATE=2026/01/01          # Earliest date to scan from
@@ -690,19 +637,19 @@ NEXT_PUBLIC_API_URL=http://localhost:3001
 2. Backend runs historical scan automatically
 3. Daily cron at 06:00 runs incremental scan
 4. Frontend polls `/api/scan/status` every 5s (when running) or 30s (idle)
-5. Companies populate on Dashboard as emails are processed
+5. Applications appear as emails are processed; unsure ones wait on `/review`
 
 ### Workflow 2: Manual Lead Tracking
 1. User finds a job → navigates to `/quick-lead`
 2. Pastes job URL → AI extracts company + role
 3. Saves as lead with status `researching`
 4. On `/leads/:id`: adds contacts, logs outreach moves
-5. When ready to apply: converts lead → company appears on dashboard
+5. When ready to apply: converts lead → it appears in Applications
 
-### Workflow 3: Company Status Override
-1. On `/companies/:id`, use `StatusSelect` to manually set status
-2. Sets `status_override=1` — future email scans won't auto-change status
-3. Override can be cleared by selecting the same status again (implementation-dependent)
+### Workflow 3: Correcting a Mistake
+1. On `/`, open the row menu and choose "Not a job application" (Undo appears right away)
+2. On `/companies/:id`, "Not my application" removes a single email
+3. On `/review`, "It's a job" brings back something that was filtered out
 
 ---
 
@@ -710,9 +657,8 @@ NEXT_PUBLIC_API_URL=http://localhost:3001
 
 ### Idempotency Guarantees
 - `emails.gmail_message_id` UNIQUE → no duplicate email storage
-- `job_interactions.email_id` UNIQUE → each email processed exactly once
+- `job_interactions.email_id` UNIQUE → one event per email
 - `processed_flag=1` → skip re-processing on next scan
-- `companies.domain` UNIQUE → no duplicate company per domain
 
 ### Crash Recovery
 - On startup: any stale `status='running'` scan_run is marked `failed`
@@ -720,7 +666,7 @@ NEXT_PUBLIC_API_URL=http://localhost:3001
 - Already-processed emails skipped via `processed_flag`
 
 ### Single-User Design
-- No auth layer on API routes (localhost only)
+- No auth layer on API routes: anyone who can reach the backend URL can read the data
 - SQLite — no connection pooling needed
 - `sync_state` is a single-row table (always `id=1`)
 - Token file stored locally, not in DB

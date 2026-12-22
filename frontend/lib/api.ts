@@ -11,6 +11,9 @@ import type {
   ExtractUrlResponse,
   CompanyContact,
   ExtractLinkedInResponse,
+  ApplicationStatus,
+  Company,
+  ReviewResponse,
 } from './types';
 
 export const API_BASE =
@@ -51,6 +54,46 @@ export const updateCompanyStatus = (
     body: JSON.stringify({ status }),
   });
 
+type CompanyFields = Partial<Pick<Company, 'name' | 'domain' | 'role' | 'notes' | 'job_url'>>;
+
+const post = <T>(path: string, body?: unknown): Promise<T> =>
+  request<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) });
+
+export const fetchDismissedCompanies = (): Promise<CompaniesResponse> =>
+  request<CompaniesResponse>('/api/companies?dismissed=1');
+
+export const createCompany = (
+  data: CompanyFields & { status?: ApplicationStatus; applied_at?: string }
+): Promise<{ company: Company }> => post('/api/companies', data);
+
+export const updateCompany = (id: number, data: CompanyFields): Promise<{ company: Company }> =>
+  request(`/api/companies/${id}`, { method: 'PATCH', body: JSON.stringify(data) });
+
+/** notAJob also teaches the detector and blocks the sender where that is safe. */
+export const dismissCompany = (id: number, notAJob: boolean): Promise<{ blocked: string[] }> =>
+  post(`/api/companies/${id}/dismiss`, { not_a_job: notAJob });
+
+export const restoreCompany = (id: number): Promise<{ company: Company }> => post(`/api/companies/${id}/restore`);
+
+export const mergeCompany = (id: number, into: number): Promise<{ company: Company }> =>
+  post(`/api/companies/${id}/merge`, { into });
+
+// ─── Review ───────────────────────────────────────────────────────────────────
+
+export const fetchReview = (): Promise<ReviewResponse> => request('/api/review');
+
+export const acceptReview = (
+  id: number,
+  data: { company_name?: string; role?: string | null; status?: ApplicationStatus }
+): Promise<{ company: Company }> => post(`/api/review/${id}/accept`, data);
+
+export const rejectReview = (id: number): Promise<{ blocked: string | null }> => post(`/api/review/${id}/reject`);
+export const resetReview = (id: number): Promise<{ success: boolean }> => post(`/api/review/${id}/reset`);
+export const reviewToLead = (id: number): Promise<{ lead: Lead }> => post(`/api/review/${id}/lead`);
+export const blockSender = (address: string): Promise<{ address: string }> => post('/api/review/blocked', { address });
+export const unblockSender = (address: string): Promise<{ success: boolean }> =>
+  request(`/api/review/blocked/${encodeURIComponent(address)}`, { method: 'DELETE' });
+
 // ─── Scan ─────────────────────────────────────────────────────────────────────
 
 export const fetchScanStatus = (): Promise<ScanStatus> =>
@@ -58,6 +101,8 @@ export const fetchScanStatus = (): Promise<ScanStatus> =>
 
 export const triggerScan = (): Promise<{ message: string }> =>
   request<{ message: string }>('/api/scan/trigger', { method: 'POST' });
+
+export const recheckTracked = (): Promise<{ message: string }> => post('/api/scan/recheck');
 
 // ─── Auth ─────────────────────────────────────────────────────────────────────
 

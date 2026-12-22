@@ -20,6 +20,7 @@ import {
   createCompany,
   createJobInteraction,
   createLeadMove,
+  deleteCompany,
   deleteInteractionByEmail,
   dismissCompany,
   dismissIfEmpty,
@@ -221,7 +222,10 @@ export class CompanyService {
       const address = extractAddress(email.from_address);
       if (address) unblockSender(address);
       labelEmail(email.id, null);
-      if (interaction && !dismissIfEmpty(interaction.company_id)) recomputeCompany(interaction.company_id);
+      if (!interaction) return;
+      // An undo should leave no trace: drop a company that existed only for this email
+      if (dismissIfEmpty(interaction.company_id)) deleteCompany(interaction.company_id);
+      else recomputeCompany(interaction.company_id);
     });
   }
 

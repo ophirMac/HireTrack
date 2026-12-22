@@ -6,8 +6,8 @@ import type { Lead, LeadStatus, LeadSource } from '../lib/types';
 const STATUS_OPTIONS: { value: LeadStatus; label: string }[] = [
   { value: 'researching',        label: 'Researching' },
   { value: 'contacted',          label: 'Contacted' },
-  { value: 'waiting_response',   label: 'Waiting Response' },
-  { value: 'preparing_to_apply', label: 'Preparing to Apply' },
+  { value: 'waiting_response',   label: 'Waiting response' },
+  { value: 'preparing_to_apply', label: 'Preparing to apply' },
   { value: 'applied',            label: 'Applied' },
 ];
 
@@ -61,8 +61,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
     }
   }
 
-  const inputClass =
-    'w-full bg-surface border border-surface-border rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-brand transition-colors';
+  const inputClass = 'field';
   const labelClass = 'block text-xs font-medium text-zinc-400 mb-1';
 
   return (
@@ -75,7 +74,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label className={labelClass}>Company Name *</label>
+          <label className={labelClass}>Company *</label>
           <input
             type="text"
             value={company_name}
@@ -87,7 +86,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         </div>
 
         <div>
-          <label className={labelClass}>Job Role / Opportunity</label>
+          <label className={labelClass}>Role</label>
           <input
             type="text"
             value={role}
@@ -98,7 +97,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         </div>
 
         <div className="sm:col-span-2">
-          <label className={labelClass}>Job Listing URL</label>
+          <label className={labelClass}>Job link</label>
           <input
             type="url"
             value={job_url}
@@ -109,7 +108,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         </div>
 
         <div>
-          <label className={labelClass}>Contact Person</label>
+          <label className={labelClass}>Contact person</label>
           <input
             type="text"
             value={contact_person}
@@ -120,7 +119,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         </div>
 
         <div>
-          <label className={labelClass}>Contact Source</label>
+          <label className={labelClass}>Source</label>
           <select
             value={contact_source}
             onChange={(e) => setSource(e.target.value as LeadSource | '')}
@@ -134,7 +133,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         </div>
 
         <div>
-          <label className={labelClass}>Date First Contacted</label>
+          <label className={labelClass}>First contacted</label>
           <input
             type="date"
             value={date_first_contacted}
@@ -172,7 +171,7 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         <button
           type="submit"
           disabled={saving}
-          className="px-4 py-2 rounded-lg bg-brand text-white text-sm font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
+          className="px-4 py-2 rounded-lg bg-brand-solid text-white text-sm font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
         >
           {saving ? 'Saving…' : submitLabel}
         </button>
@@ -183,7 +182,6 @@ export default function LeadForm({ initial = {}, onSubmit, onCancel, submitLabel
         >
           Cancel
         </button>
-        <div></div>
       </div>
     </form>
   );

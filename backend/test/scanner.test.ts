@@ -118,6 +118,7 @@ test('review: accept with corrections, undo, reject', () => {
   assert.equal(company.domain, null, 'the hiring platform is not the employer’s website');
   companies.resetEmail(db.getEmailById(email.id)!);
   assert.ok(!names().includes('Tidewater'));
+  assert.equal(db.findCompanyByName('Tidewater'), undefined, 'undo leaves no empty company behind');
   companies.rejectEmail(db.getEmailById(email.id)!);
   assert.equal(db.getEmailById(email.id)!.user_label, 0);
 });
@@ -179,4 +180,12 @@ test('merging keeps every email', () => {
   db.mergeCompanies(a.id, b.id);
   assert.equal(db.getCompanyById(a.id), undefined);
   assert.equal(db.getInteractionsByCompany(b.id).length, 2);
+});
+
+test('converting a lead keeps its role and job link', () => {
+  const lead = db.createLead({ company_name: 'Openfield', role: 'GIS Developer', job_url: 'https://example.com/job', status: 'researching' } as Parameters<typeof db.createLead>[0]);
+  const c = db.createCompany({ name: 'Openfield' });
+  db.convertLead(lead.id, c.id);
+  const saved = db.getCompanyById(c.id)!;
+  assert.deepEqual([saved.role, saved.job_url], ['GIS Developer', 'https://example.com/job']);
 });

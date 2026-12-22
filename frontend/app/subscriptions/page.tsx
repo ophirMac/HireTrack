@@ -133,11 +133,11 @@ export default function SubscriptionsPage() {
   const empty = !isLoading && !error && subs.length === 0;
 
   return (
-    <div className="px-4 sm:px-6 py-5 sm:py-6 max-w-5xl mx-auto pb-24">
+    <div className="page max-w-5xl">
       {/* ── Header ─────────────────────────────────────────────────────── */}
       <div className="flex items-start justify-between gap-3 mb-5">
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold text-zinc-100">Subscriptions</h1>
+          <h1 className="text-[1.65rem] sm:text-4xl font-semibold">Subscriptions</h1>
           <p className="text-xs sm:text-sm text-zinc-500 mt-0.5 truncate">
             {scan?.isRunning
               ? 'Scanning your inbox…'
@@ -177,7 +177,7 @@ export default function SubscriptionsPage() {
           <button
             onClick={() => setAdding(true)}
             title="Add manually"
-            className="h-9 w-9 sm:w-auto sm:px-3 flex items-center justify-center gap-2 rounded-lg bg-brand hover:bg-brand-hover text-white transition-colors"
+            className="h-9 w-9 sm:w-auto sm:px-3 flex items-center justify-center gap-2 rounded-lg bg-brand-solid hover:bg-brand text-white transition-colors"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2.2} viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" d="M12 5v14M5 12h14" />
@@ -450,7 +450,7 @@ export default function SubscriptionsPage() {
       </Sheet>
 
       {toast && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-zinc-100 shadow-xl" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>
+        <div className="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-zinc-100 shadow-xl" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>
           {toast}
         </div>
       )}
@@ -587,7 +587,7 @@ function RecCard({
         {rec.kind === 'planned_cancel' && single ? (
           <>
             {single.cancel_url && (
-              <a href={single.cancel_url} target="_blank" rel="noopener noreferrer" className={clsx(btn, 'bg-brand text-white hover:bg-brand-hover')}>
+              <a href={single.cancel_url} target="_blank" rel="noopener noreferrer" className={clsx(btn, 'bg-brand-solid text-white hover:bg-brand')}>
                 Cancel now ↗
               </a>
             )}
@@ -697,7 +697,7 @@ function EmptyState({ scanning, canScan, onScan, onAdd }: { scanning: boolean; c
       {!scanning && (
         <div className="flex flex-col sm:flex-row gap-2 justify-center mt-5">
           {canScan && (
-            <button onClick={onScan} className="px-4 py-2.5 rounded-lg bg-brand hover:bg-brand-hover text-sm font-medium text-white">
+            <button onClick={onScan} className="px-4 py-2.5 rounded-lg bg-brand-solid hover:bg-brand text-sm font-medium text-white">
               Scan my inbox
             </button>
           )}

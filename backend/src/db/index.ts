@@ -1111,6 +1111,15 @@ export function convertLead(leadId: number, companyId: number): void {
         WHERE id = @id`
     )
     .run({ id: leadId, company_id: companyId });
+  // Carry over what the lead already knew
+  getDb()
+    .prepare(
+      `UPDATE companies
+          SET role = COALESCE(role, (SELECT role FROM leads WHERE id = @id)),
+              job_url = COALESCE(job_url, (SELECT job_url FROM leads WHERE id = @id))
+        WHERE id = @company_id`
+    )
+    .run({ id: leadId, company_id: companyId });
 }
 
 // ─── Lead Moves ───────────────────────────────────────────────────────────────
