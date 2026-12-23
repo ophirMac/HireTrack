@@ -1,12 +1,10 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
   html {
-    font-family: 'Inter', system-ui, sans-serif;
+    color-scheme: dark;
     -webkit-font-smoothing: antialiased;
     /* Prevent any stray wide element from creating a horizontal scrollbar */
     overflow-x: hidden;
@@ -14,6 +12,23 @@
 
   body {
     @apply bg-surface text-zinc-100;
+  }
+
+  h1, h2 {
+    @apply font-display tracking-tight;
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-brand;
+  }
+
+  /* 16px inputs stop iOS from zooming the page on focus */
+  @media (max-width: 767px) {
+    input, select, textarea { font-size: 16px !important; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, ::before, ::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
   }
 
   ::-webkit-scrollbar {
@@ -38,6 +53,16 @@
   .card {
     @apply bg-surface-card border border-surface-border rounded-xl;
   }
+}
+
+@layer components {
+  .btn { @apply inline-flex items-center justify-center gap-2 min-h-[36px] px-3.5 rounded-lg text-sm font-medium whitespace-nowrap transition-colors disabled:opacity-50 disabled:cursor-not-allowed; }
+  .btn-primary { @apply btn bg-brand-solid text-white hover:bg-brand; }
+  .btn-quiet { @apply btn border border-surface-border text-zinc-300 hover:text-zinc-100 hover:bg-surface-elevated; }
+  .btn-danger { @apply btn bg-red-500/15 text-red-300 hover:bg-red-500/25; }
+  .field { @apply w-full bg-surface border border-surface-border rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:outline-none focus:border-brand transition-colors; }
+  .label { @apply block text-xs font-medium text-zinc-400 mb-1; }
+  .page { @apply px-4 sm:px-8 py-6 sm:py-8 mx-auto; }
 }
 
 /* ── Subscriptions: sheet animations ───────────────────────────────────── */

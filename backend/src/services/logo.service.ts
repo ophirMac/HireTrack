@@ -27,7 +27,10 @@ export class LogoService {
 
     // Cache hit
     const cached = getLogoCache(domain);
-    if (cached !== null) return cached || null;
+    if (cached !== null) {
+      if (cached) updateCompanyLogo(companyId, cached);
+      return cached || null;
+    }
 
     // Resolve in background — never await in hot path
     this.resolveAndCache(companyId, domain).catch((err) => {

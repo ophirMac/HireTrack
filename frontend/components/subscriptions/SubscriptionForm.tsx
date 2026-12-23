@@ -170,7 +170,7 @@ export default function SubscriptionForm({
         <button
           type="submit"
           disabled={saving}
-          className="flex-1 px-4 py-2.5 rounded-lg bg-brand hover:bg-brand-hover text-sm font-medium text-white disabled:opacity-50 transition-colors"
+          className="flex-1 px-4 py-2.5 rounded-lg bg-brand-solid hover:bg-brand text-sm font-medium text-white disabled:opacity-50 transition-colors"
         >
           {saving ? 'Saving…' : submitLabel}
         </button>

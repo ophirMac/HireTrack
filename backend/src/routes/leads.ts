@@ -12,6 +12,7 @@ import {
   deleteLeadMove,
   findCompanyByName,
   createCompany,
+  restoreCompany,
   listLeadContacts,
   createLeadContact,
   updateLeadContact,
@@ -306,6 +307,7 @@ router.post('/:id/convert', (req: Request, res: Response) => {
 
   // Reuse existing company if name matches, otherwise create a new one
   let company = findCompanyByName(lead.company_name);
+  if (company?.dismissed_at) restoreCompany(company.id);
 
   if (!company) {
     company = createCompany({

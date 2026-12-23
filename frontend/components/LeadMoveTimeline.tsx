@@ -53,8 +53,7 @@ export default function LeadMoveTimeline({ moves, onAdd, onDelete }: Props) {
     }
   }
 
-  const inputClass =
-    'w-full bg-surface border border-surface-border rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-brand transition-colors';
+  const inputClass = 'field';
 
   function formatDate(d: string) {
     try { return format(new Date(d), 'MMM d, yyyy'); }
@@ -64,12 +63,12 @@ export default function LeadMoveTimeline({ moves, onAdd, onDelete }: Props) {
   return (
     <div>
       <div className="flex items-center justify-between mb-4">
-        <h3 className="text-sm font-semibold text-zinc-300">Action Timeline</h3>
+        <h3 className="text-sm font-semibold text-zinc-300">What you did</h3>
         <button
           onClick={() => setShowForm((v) => !v)}
           className="text-xs px-3 py-1.5 rounded-lg bg-brand/15 text-brand hover:bg-brand/25 font-medium transition-colors"
         >
-          {showForm ? 'Cancel' : '+ Add Action'}
+          {showForm ? 'Cancel' : '+ Add action'}
         </button>
       </div>
 
@@ -86,7 +85,7 @@ export default function LeadMoveTimeline({ moves, onAdd, onDelete }: Props) {
               <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className={inputClass} required />
             </div>
             <div>
-              <label className="block text-xs font-medium text-zinc-400 mb-1">Person Contacted</label>
+              <label className="block text-xs font-medium text-zinc-400 mb-1">Person</label>
               <input type="text" value={person} onChange={(e) => setPerson(e.target.value)} placeholder="e.g. Jane (Recruiter)" className={inputClass} />
             </div>
           </div>
@@ -109,9 +108,9 @@ export default function LeadMoveTimeline({ moves, onAdd, onDelete }: Props) {
             <button
               type="submit"
               disabled={saving}
-              className="px-3 py-1.5 rounded-lg bg-brand text-white text-xs font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
+              className="px-3 py-1.5 rounded-lg bg-brand-solid text-white text-xs font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
             >
-              {saving ? 'Saving…' : 'Add Action'}
+              {saving ? 'Saving…' : 'Add action'}
             </button>
           </div>
         </form>
@@ -130,7 +129,7 @@ export default function LeadMoveTimeline({ moves, onAdd, onDelete }: Props) {
                   <button
                     onClick={() => handleDelete(move.id)}
                     disabled={deletingId === move.id}
-                    className="shrink-0 text-zinc-600 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-all disabled:opacity-50"
+                    className="shrink-0 text-zinc-600 hover:text-red-400 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 transition-all disabled:opacity-50"
                     title="Delete action"
                   >
                     {deletingId === move.id ? (

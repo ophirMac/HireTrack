@@ -4,7 +4,7 @@
 //   - Navigation (HTML pages): network-first, cache fallback
 //   - API calls (/api/): network-only (never cache)
 
-const CACHE_NAME = 'hiretrack-v1';
+const CACHE_NAME = 'hiretrack-v2';
 
 const STATIC_PREFIXES = ['/_next/static/', '/icons/', '/icon', '/apple-icon'];
 

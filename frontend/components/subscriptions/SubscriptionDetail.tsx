@@ -206,7 +206,7 @@ export default function SubscriptionDetail({
             href={s.cancel_url}
             target="_blank"
             rel="noopener noreferrer"
-            className="col-span-2 flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-brand hover:bg-brand-hover text-sm font-medium text-white transition-colors"
+            className="col-span-2 flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-brand-solid hover:bg-brand text-sm font-medium text-white transition-colors"
           >
             Manage / cancel on {s.vendor_domain ?? 'vendor site'}
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">

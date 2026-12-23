@@ -23,8 +23,7 @@ export default function CompanyContactsPanel({ contacts, onAdd, onDelete }: Prop
   const [extractedBio, setExtractedBio] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
 
-  const inputClass =
-    'w-full bg-surface border border-surface-border rounded-lg px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-brand transition-colors';
+  const inputClass = 'field';
 
   function resetForm() {
     setName('');
@@ -98,7 +97,7 @@ export default function CompanyContactsPanel({ contacts, onAdd, onDelete }: Prop
           <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
             <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
           </svg>
-          {showForm ? 'Cancel' : 'Add Contact'}
+          {showForm ? 'Cancel' : 'Add contact'}
         </button>
       </div>
 
@@ -137,7 +136,7 @@ export default function CompanyContactsPanel({ contacts, onAdd, onDelete }: Prop
           {/* LinkedIn URL input */}
           {mode === 'linkedin' && (
             <div>
-              <label className="block text-xs font-medium text-zinc-400 mb-1">LinkedIn Profile URL</label>
+              <label className="block text-xs font-medium text-zinc-400 mb-1">LinkedIn profile URL</label>
               <div className="flex gap-2">
                 <input
                   type="url"
@@ -228,9 +227,9 @@ export default function CompanyContactsPanel({ contacts, onAdd, onDelete }: Prop
           <button
             type="submit"
             disabled={saving || !name.trim()}
-            className="px-4 py-2 rounded-lg bg-brand text-white text-sm font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
+            className="px-4 py-2 rounded-lg bg-brand-solid text-white text-sm font-medium hover:bg-brand-hover disabled:opacity-50 transition-colors"
           >
-            {saving ? 'Adding…' : 'Add Contact'}
+            {saving ? 'Adding…' : 'Add contact'}
           </button>
         </form>
       )}
@@ -295,7 +294,7 @@ export default function CompanyContactsPanel({ contacts, onAdd, onDelete }: Prop
               <button
                 onClick={() => handleDelete(contact.id)}
                 disabled={deletingId === contact.id}
-                className="opacity-0 group-hover:opacity-100 p-1.5 rounded-lg text-zinc-600 hover:text-red-400 hover:bg-red-400/10 transition-all disabled:opacity-50"
+                className="md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 p-1.5 rounded-lg text-zinc-600 hover:text-red-400 hover:bg-red-400/10 transition-all disabled:opacity-50"
                 title="Remove contact"
               >
                 {deletingId === contact.id ? (

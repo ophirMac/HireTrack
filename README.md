@@ -10,9 +10,11 @@ A production-grade personal job-application tracking platform that connects to y
 ┌─────────────────────────────────────────────────────────────┐
 │  FRONTEND  (Next.js 14 + Tailwind)  — localhost:3000        │
 │                                                             │
-│  /           → Dashboard (all companies + status)          │
+│  /           → Applications on a shared timeline           │
+│  /review     → Unsure emails, filtered out, blocked        │
+│  /leads      → Jobs you haven't applied to yet             │
 │  /companies/:id → Company detail + timeline                │
-│  /scan       → Scan monitor + progress + run logs          │
+│  /scan       → Sync now, re-check, past scans              │
 └──────────────────────┬──────────────────────────────────────┘
                        │  REST API (SWR polling)
 ┌──────────────────────▼──────────────────────────────────────┐
@@ -49,7 +51,9 @@ HireTrack/
 │       │   └── index.ts      # Typed query functions
 │       ├── services/
 │       │   ├── gmail.service.ts    # OAuth2 + message fetching + parsing
-│       │   ├── openai.service.ts   # classify() + extract()
+│       │   ├── job-signals.ts      # Detection rules + checks (pure)
+│       │   ├── pipeline-status.ts  # Stage from history (pure)
+│       │   ├── openai.service.ts   # triage() + analyzeEmail()
 │       │   ├── scanner.service.ts  # Pipeline orchestration
 │       │   ├── company.service.ts  # Dedup + aggregation logic
 │       │   └── logo.service.ts     # Logo resolution + caching
@@ -58,6 +62,7 @@ HireTrack/
 │       ├── routes/
 │       │   ├── auth.ts
 │       │   ├── companies.ts
+│       │   ├── review.ts
 │       │   └── scan.ts
 │       ├── middleware/
 │       │   └── error.ts
@@ -72,16 +77,17 @@ HireTrack/
     ├── tailwind.config.ts
     ├── app/
     │   ├── layout.tsx          # Root layout (sidebar)
-    │   ├── page.tsx            # Dashboard page
+    │   ├── page.tsx            # Applications
     │   ├── companies/[id]/page.tsx  # Company detail
-    │   └── scan/page.tsx       # Scan monitor
+    │   ├── review/page.tsx     # Emails that need you
+    │   └── scan/page.tsx       # Sync
     ├── components/
     │   ├── Sidebar.tsx
-    │   ├── StatusBadge.tsx     # Color-coded status pills
-    │   ├── CompanyCard.tsx     # Logo + name + status + meta
-    │   ├── Timeline.tsx        # Chronological interaction list
-    │   └── ScanProgressPanel.tsx # Progress bar + metrics + run log
+    │   ├── Track.tsx           # One application on the shared time axis
+    │   ├── ApplicationForm.tsx
+    │   └── ui/                 # Menu, Toast, ConfirmDialog, StageControl…
     └── lib/
+        ├── stages.ts           # Stage names, colours, wording
         ├── types.ts            # Shared TypeScript types
         └── api.ts              # fetch() wrappers for all endpoints
 ```
@@ -95,22 +101,19 @@ HireTrack/
 | `companies` | One row per employer. Domain as dedup key. |
 | `emails` | Raw Gmail messages. `gmail_message_id` UNIQUE. |
 | `job_interactions` | Job-related emails with extracted structured data. |
+| `blocked_senders` | Addresses whose mail is never treated as a job. |
 | `scan_runs` | Append-only log of every scan execution. |
 | `sync_state` | Single-row cursor: last page token + timestamps. |
 | `logo_cache` | Persisted logo URL resolutions per domain. |
 
-### Application Status Values
+### Stages
 
-| Status | Meaning |
-|---|---|
-| `applied` | You submitted an application |
-| `confirmation` | Application received/acknowledged |
-| `recruiter_reachout` | Cold outreach from a recruiter |
-| `interview` | Interview scheduled or conducted |
-| `assignment` | Take-home test or coding challenge |
-| `rejection` | Application was declined |
-| `offer` | Job offer extended |
-| `unknown` | Cannot determine |
+| Stage | Shown as | Meaning |
+|---|---|---|
+| `applied` | Applied | Application sent or received |
+| `interviewing` | Interviewing | Interview or assessment under way |
+| `offer` | Offer | Offer received |
+| `rejected` | Closed | Turned down, or closed by you |
 
 ---
 
@@ -212,8 +215,7 @@ On first boot (after Gmail auth), the scheduler automatically:
 4. Paginates through ALL messages, 100 per page
 5. For each page:
    - Fetches full message details (25 at a time, 400ms batch delay)
-   - Runs OpenAI classifier on each email (gpt-4o-mini, ~50ms each)
-   - For job-related emails: runs full extraction → creates `job_interaction`
+   - Runs each email through the detection pipeline below
    - Saves `pageToken` to `sync_state` after each page (crash-safe resume)
 6. When complete: sets `history_scan_completed = 1`, clears `pageToken`
 
@@ -228,78 +230,65 @@ After historical scan completes, a cron job runs at **06:00 every day**:
 3. Processes only new emails through the same pipeline
 4. Updates `last_scanned_after` to current time
 
-### Email Processing Pipeline (per email)
+### How Emails Are Judged
 
 ```
-gmail_message_id
-       │
-       ▼
-[1] Idempotency check (skip if processed_flag = 1)
-       │
-       ▼
-[2] Fetch full message from Gmail API (with retry + timeout)
-       │
-       ▼
-[3] Upsert to emails table (raw storage)
-       │
-       ▼
-[4] OpenAI classify: job-related? (gpt-4o-mini, cheap, fast)
-       │
-       ├── No  → mark processed, skip
-       │
-       └── Yes ▼
-[5] OpenAI extract: company, role, status, confidence
-       │
-       ▼
-[6] Company dedup: domain match → name match → create new
-       │
-       ▼
-[7] Logo resolution (background, cached in logo_cache)
-       │
-       ▼
-[8] Create job_interaction record
-       │
-       ▼
-[9] Update company.current_status + last_interaction_at
-       │
-       ▼
-[10] Mark email processed_flag = 1
+new Gmail message
+   │  already judged? → skip (an email is judged once, never re-rolled)
+   ▼
+[1] Rules          screenEmail(): blocked senders, job alerts, tools, newsletters → out, no AI call
+   ▼
+[2] Triage         cheap AI question on subject + preview: could this be about my application?
+   ▼
+[3] Analysis       AI reads the whole email → category, company, role, a word-for-word quote, confidence
+   ▼
+[4] Checks         decide(): is the quote really in the email? is the company named in it?
+   │               is the mailbox owner the candidate? is it confident enough?
+   ├── track   → added to Applications
+   ├── review  → waits on the Review page for you
+   └── drop    → listed under Review → Filtered out, with the reason
 ```
 
-### Company Matching Algorithm
+- Only `application_received`, `application_update`, `assessment`, `interview`, `offer` and `rejection` can be
+  tracked. Recruiter messages go to Review, where they can be saved as leads.
+- A read that fails (network, rate limit) is retried on the next scan.
+- Rules, categories and thresholds are in `backend/src/services/job-signals.ts`.
 
+**Learning from corrections.** "Not a job application" hides the company and blocks its sender, unless that address
+also sends mail for applications you kept or belongs to a shared hiring platform. Recent corrections are also given to
+the AI as examples. Everything can be undone from Review.
+
+**Upgrades.** `CLASSIFIER_VERSION` marks which version judged an email. When it goes up, the next scan first re-checks
+the emails that are already tracked and hides companies that no longer qualify. Anything you confirmed or edited is kept,
+and hidden companies can be restored from Review → Removed.
+
+**When you find a mistake**, add it to `backend/test/fixtures.ts`, then:
+
+```bash
+cd backend
+npm test        # rules and full scans against a temporary database, no network
+npm run eval    # the same emails through the live AI (needs OPENAI_API_KEY)
 ```
-Extract sender domain from from_address
-    ↓
-1. Exact domain match in companies table → return match
-    ↓ (no match)
-2. AI-extracted domain match → return match
-    ↓ (no match)
-3. Fuzzy name match (case-insensitive LIKE) → return match
-    ↓ (no match)
-4. Create new company record
-```
 
-Freemail domains (gmail.com, outlook.com, etc.) are excluded from domain matching.
+### Company Matching
 
-### Status Update Logic
+1. An earlier verified email in the same Gmail thread
+2. The employer's own domain (never a shared one such as greenhouse.io, linkedin.com or gmail.com)
+3. The company name, ignoring case and suffixes such as Inc or Ltd
+4. Otherwise a new company, which requires a real company name
 
-A company's `current_status` is always set to the status of the **most recently received** meaningful interaction.
+Two entries for one employer can be merged from the company page. A matching lead is linked, not deleted.
 
-"Meaningful" statuses (in order of importance):
-`offer` > `interview` > `assignment` > `applied` > `recruiter_reachout` > `confirmation`
+### Stage Logic
 
-If the latest email produces status `unknown`, the previous meaningful status is preserved.
+The stage comes from the whole history of each role, not just the latest email, so a late "we received your application"
+can't undo an interview. A stage you set by hand holds until a newer email moves the application on.
 
 ---
 
 ## Monitor Progress
 
-Visit **http://localhost:3000/scan** to see:
-- Progress bar (historical scan %)
-- Emails scanned vs. total estimated
-- Active scan status
-- Full scan run history table with duration + job email counts
+Visit **http://localhost:3000/scan** for progress and past scans.
 
 Or poll the API directly:
 ```bash
@@ -312,7 +301,7 @@ curl http://localhost:3001/api/scan/status | jq
 curl -X POST http://localhost:3001/api/scan/trigger
 ```
 
-Or click **Trigger Scan** on the Scan Monitor page.
+Or click **Check for new emails** on the Sync page. `POST /api/scan/recheck` re-checks the emails already tracked.
 
 ---
 
@@ -325,7 +314,7 @@ Or click **Trigger Scan** on the Scan Monitor page.
 
 ### Idempotency
 - `gmail_message_id` UNIQUE — duplicate emails are never stored twice
-- `email_id` UNIQUE on `job_interactions` — AI extraction runs exactly once per email
+- `email_id` UNIQUE on `job_interactions` — one tracked event per email
 - `processed_flag = 1` guards against re-processing on restart
 - Historical scan cursor persisted after every page — safe to restart at any time
 
