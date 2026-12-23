@@ -5,9 +5,12 @@ import useSWR from 'swr';
 import clsx from 'clsx';
 import { formatDistanceToNow } from 'date-fns';
 import { API_BASE, GOOGLE_AUTH_URL } from '@/lib/api';
+import { gmailUrl } from '@/lib/stages';
+import { errorText, useToast } from '@/components/ui/Toast';
 import {
   CATEGORY_META,
   CURRENCIES,
+  CYCLE_LABEL,
   CYCLE_SHORT,
   createSubscription,
   daysFromToday,
@@ -15,9 +18,11 @@ import {
   fromUsd,
   money,
   relDays,
+  setSubscriptionVerdict,
   shortDate,
   startSubscriptionScan,
   updateSubscription,
+  type BillingCycle,
   type Recommendation,
   type Subscription,
   type SubscriptionsResponse,
@@ -27,7 +32,7 @@ import Sheet from '@/components/subscriptions/Sheet';
 import SubscriptionForm from '@/components/subscriptions/SubscriptionForm';
 import SubscriptionDetail, { SheetTitle } from '@/components/subscriptions/SubscriptionDetail';
 
-type Tab = 'active' | 'cancelled' | 'all';
+type Tab = 'active' | 'ended' | 'removed';
 type Sort = 'cost' | 'renewal' | 'name';
 
 const CURRENCY_KEY = 'subs.displayCurrency';
@@ -43,7 +48,7 @@ export default function SubscriptionsPage() {
   const [openId, setOpenId] = useState<number | null>(null);
   const [adding, setAdding] = useState(false);
   const [showAllRecs, setShowAllRecs] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
+  const flash = useToast();
 
   // Display currency: saved choice, else the currency you spend most in.
   useEffect(() => {
@@ -72,19 +77,12 @@ export default function SubscriptionsPage() {
   const fx = data?.fx ?? { USD: 1 };
   const conv = useCallback((usd: number) => fromUsd(usd, displayCurrency, fx), [displayCurrency, fx]);
 
-  const flash = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 2_800);
-  };
-
   const subs = data?.subscriptions ?? [];
   const byId = useMemo(() => new Map(subs.map((s) => [s.id, s])), [subs]);
   const openSub = openId != null ? byId.get(openId) ?? null : null;
 
   const list = useMemo(() => {
-    const filtered = subs.filter((s) =>
-      tab === 'all' ? true : tab === 'cancelled' ? s.status === 'cancelled' : s.status !== 'cancelled'
-    );
+    const filtered = subs.filter((s) => s.group === tab);
     return filtered.sort((a, b) => {
       if (sort === 'name') return a.name.localeCompare(b.name);
       if (sort === 'renewal')
@@ -93,17 +91,19 @@ export default function SubscriptionsPage() {
     });
   }, [subs, tab, sort]);
 
+  const toCheck = subs.filter((s) => s.group === 'check');
   const upcoming = useMemo(
     () =>
       subs
-        .filter((s) => s.status !== 'cancelled' && s.days_until_renewal != null && s.days_until_renewal <= 35)
+        .filter((s) => s.group === 'active' && s.days_until_renewal != null && s.days_until_renewal <= 35)
         .sort((a, b) => a.days_until_renewal! - b.days_until_renewal!),
     [subs]
   );
 
   const counts = {
-    active: subs.filter((s) => s.status !== 'cancelled').length,
-    cancelled: subs.filter((s) => s.status === 'cancelled').length,
+    active: subs.filter((s) => s.group === 'active').length,
+    ended: subs.filter((s) => s.group === 'ended').length,
+    removed: subs.filter((s) => s.group === 'removed').length,
   };
 
   const scan = data?.scan;
@@ -113,7 +113,7 @@ export default function SubscriptionsPage() {
       flash(full ? 'Full rescan started' : 'Scanning your inbox…');
       mutate();
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Failed to start scan');
+      flash(errorText(err), { error: true });
     }
   };
 
@@ -123,7 +123,22 @@ export default function SubscriptionsPage() {
       flash(msg);
       mutate();
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Failed to update');
+      flash(errorText(err), { error: true });
+    }
+  };
+
+  const decide = async (s: Subscription, verdict: 'yes' | 'no', cycle?: BillingCycle) => {
+    try {
+      await setSubscriptionVerdict(s.id, verdict, cycle);
+      mutate();
+      flash(verdict === 'yes' ? `${s.name} added` : `${s.name} removed. Its receipts will be ignored`, {
+        undo: async () => {
+          await setSubscriptionVerdict(s.id, null);
+          mutate();
+        },
+      });
+    } catch (err) {
+      flash(errorText(err), { error: true });
     }
   };
 
@@ -234,6 +249,20 @@ export default function SubscriptionsPage() {
       ) : (
         summary && (
           <>
+            {toCheck.length > 0 && (
+              <section className="mb-7" aria-labelledby="to-check">
+                <h2 id="to-check" className="text-lg font-semibold">
+                  {toCheck.length === 1 ? 'Is this a subscription?' : `Are these ${toCheck.length} subscriptions?`}
+                </h2>
+                <p className="text-sm text-zinc-500 mt-0.5 mb-3">The emails don’t say clearly, so these aren’t in your total yet.</p>
+                <ul className="card divide-y divide-surface-border">
+                  {toCheck.map((s) => (
+                    <CheckRow key={s.id} s={s} onDecide={decide} />
+                  ))}
+                </ul>
+              </section>
+            )}
+
             {/* ── Hero ───────────────────────────────────────────────────── */}
             <section className="relative overflow-hidden rounded-2xl border border-surface-border bg-gradient-to-br from-brand/20 via-surface-card to-surface-card p-5 sm:p-6 mb-3">
               <div className="absolute -top-24 -right-16 w-64 h-64 rounded-full bg-brand/20 blur-3xl pointer-events-none" />
@@ -362,8 +391,8 @@ export default function SubscriptionsPage() {
                   {(
                     [
                       ['active', `Active ${counts.active}`],
-                      ['cancelled', `Ended ${counts.cancelled}`],
-                      ['all', 'All'],
+                      ['ended', `Ended ${counts.ended}`],
+                      ['removed', `Removed ${counts.removed}`],
                     ] as Array<[Tab, string]>
                   ).map(([v, l]) => (
                     <button
@@ -394,9 +423,13 @@ export default function SubscriptionsPage() {
                 <div className="card p-8 text-center text-sm text-zinc-500">Nothing here.</div>
               ) : (
                 <ul className="card divide-y divide-surface-border overflow-hidden">
-                  {list.map((s) => (
-                    <SubRow key={s.id} s={s} displayCurrency={displayCurrency} conv={conv} onOpen={() => setOpenId(s.id)} />
-                  ))}
+                  {list.map((s) =>
+                    tab === 'removed' ? (
+                      <RemovedRow key={s.id} s={s} onOpen={() => setOpenId(s.id)} onRestore={() => decide(s, 'yes')} />
+                    ) : (
+                      <SubRow key={s.id} s={s} displayCurrency={displayCurrency} conv={conv} onOpen={() => setOpenId(s.id)} />
+                    )
+                  )}
                 </ul>
               )}
               {scan?.gmailConnected && scan.aiConfigured && (
@@ -425,10 +458,15 @@ export default function SubscriptionsPage() {
             sub={openSub}
             displayCurrency={displayCurrency}
             fx={fx}
+            others={subs.filter((x) => x.id !== openSub.id && x.group !== 'removed')}
             onChanged={() => mutate()}
-            onDeleted={() => {
+            onRemove={() => {
               setOpenId(null);
-              flash('Removed');
+              decide(openSub, 'no');
+            }}
+            onMerged={(into) => {
+              setOpenId(into.id);
+              flash(`Merged into ${into.name}`);
               mutate();
             }}
           />
@@ -448,12 +486,6 @@ export default function SubscriptionsPage() {
           }}
         />
       </Sheet>
-
-      {toast && (
-        <div className="fixed bottom-20 md:bottom-5 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-xl bg-zinc-800 border border-zinc-700 text-sm text-zinc-100 shadow-xl" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>
-          {toast}
-        </div>
-      )}
     </div>
   );
 }
@@ -471,7 +503,7 @@ function SubRow({
   conv: (usd: number) => number;
   onOpen: () => void;
 }) {
-  const cancelled = s.status === 'cancelled';
+  const cancelled = s.group === 'ended';
   return (
     <li>
       <button onClick={onOpen} className="w-full flex items-center gap-3 px-3.5 sm:px-4 py-3 text-left hover:bg-surface-elevated/60 active:bg-surface-elevated transition-colors">
@@ -511,6 +543,59 @@ function SubRow({
   );
 }
 
+/** One question per payment; the answer also says how often it bills. */
+function CheckRow({ s, onDecide }: { s: Subscription; onDecide: (s: Subscription, verdict: 'yes' | 'no', cycle?: BillingCycle) => void }) {
+  const known = s.billing_cycle !== 'unknown';
+  return (
+    <li className="p-4 sm:flex items-center gap-4">
+      <div className="flex items-center gap-3 min-w-0 flex-1">
+        <SubLogo name={s.name} domain={s.vendor_domain} category={s.category} />
+        <div className="min-w-0">
+          <p className="font-medium truncate">
+            <bdi>{s.name}</bdi> <span className="text-zinc-400 font-normal tabular-nums">{money(s.amount, s.currency)}</span>
+          </p>
+          <p className="text-xs text-zinc-500 truncate">
+            {shortDate(s.last_event_at)}
+            {s.latest_message_id && (
+              <>
+                {', '}
+                <a href={gmailUrl(s.latest_message_id)} target="_blank" rel="noopener noreferrer" className="text-brand hover:text-brand-hover" dir="auto">
+                  {s.latest_subject ?? 'Open email'}
+                </a>
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2 mt-3 sm:mt-0">
+        {known ? (
+          <button className="btn-quiet" onClick={() => onDecide(s, 'yes')}>Yes, {CYCLE_LABEL[s.billing_cycle].toLowerCase()}</button>
+        ) : (
+          <>
+            <button className="btn-quiet" onClick={() => onDecide(s, 'yes', 'monthly')}>Yes, monthly</button>
+            <button className="btn-quiet" onClick={() => onDecide(s, 'yes', 'yearly')}>Yes, yearly</button>
+          </>
+        )}
+        <button className="btn-quiet" onClick={() => onDecide(s, 'no')}>No</button>
+      </div>
+    </li>
+  );
+}
+
+function RemovedRow({ s, onOpen, onRestore }: { s: Subscription; onOpen: () => void; onRestore: () => void }) {
+  const why = s.dismissed_by === 'user' ? 'Removed by you' : s.dismissed_by === 'auto' ? 'Ruled out by a re-check' : 'Paid once, never repeated';
+  return (
+    <li className="flex items-center gap-3 px-3.5 sm:px-4 py-3">
+      <SubLogo name={s.name} domain={s.vendor_domain} category={s.category} dim />
+      <button onClick={onOpen} className="min-w-0 flex-1 text-left">
+        <span className="block text-sm font-medium truncate"><bdi>{s.name}</bdi></span>
+        <span className="block text-xs text-zinc-500 truncate">{why}, {money(s.amount, s.currency)}</span>
+      </button>
+      <button className="btn-quiet" onClick={onRestore}>Restore</button>
+    </li>
+  );
+}
+
 function StatusPill({ s }: { s: Subscription }) {
   const pill = (text: string, cls: string) => (
     <span className={clsx('shrink-0 text-[10px] font-medium px-1.5 py-px rounded', cls)}>{text}</span>
@@ -519,7 +604,7 @@ function StatusPill({ s }: { s: Subscription }) {
   if (s.decision === 'cancel') return pill('To cancel', 'bg-red-500/15 text-red-400');
   if (s.status === 'payment_issue') return pill('Payment issue', 'bg-red-500/15 text-red-400');
   if (s.status === 'trial') return pill('Trial', 'bg-violet-500/15 text-violet-400');
-  if (s.looks_inactive) return pill('Inactive?', 'bg-amber-500/15 text-amber-400');
+  if (s.looks_inactive) return pill('Probably ended', 'bg-amber-500/15 text-amber-400');
   if (s.decision === 'keep') return pill('Keep', 'bg-emerald-500/15 text-emerald-400');
   return null;
 }

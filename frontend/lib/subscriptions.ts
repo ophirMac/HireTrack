@@ -33,6 +33,13 @@ export interface Subscription {
   cancel_by: string | null;
   days_until_renewal: number | null;
   looks_inactive: boolean;
+  group: 'active' | 'check' | 'ended' | 'removed';
+  recurring: number;
+  dismissed_at: string | null;
+  dismissed_by: 'user' | 'auto' | null;
+  last_event_at: string | null;
+  latest_subject: string | null;
+  latest_message_id: string | null;
 }
 
 export interface SubscriptionEvent {
@@ -44,6 +51,8 @@ export interface SubscriptionEvent {
   subject: string | null;
   from_address: string | null;
   gmail_message_id: string | null;
+  evidence: string | null;
+  hidden_reason: 'duplicate' | 'not_subscription' | null;
 }
 
 export interface Recommendation {
@@ -130,8 +139,11 @@ export const createSubscription = (data: SubscriptionInput) =>
   req<{ subscription: Subscription }>('/api/subscriptions', { method: 'POST', body: JSON.stringify(data) });
 export const updateSubscription = (id: number, data: SubscriptionInput) =>
   req<{ subscription: Subscription }>(`/api/subscriptions/${id}`, { method: 'PATCH', body: JSON.stringify(data) });
-export const deleteSubscription = (id: number) =>
-  req<{ success: boolean }>(`/api/subscriptions/${id}`, { method: 'DELETE' });
+/** Is it a subscription at all? null takes the answer back. */
+export const setSubscriptionVerdict = (id: number, verdict: 'yes' | 'no' | null, billing_cycle?: BillingCycle) =>
+  req<{ subscription: Subscription }>(`/api/subscriptions/${id}/verdict`, { method: 'POST', body: JSON.stringify({ verdict, billing_cycle }) });
+export const mergeSubscription = (intoId: number, fromId: number) =>
+  req<{ subscription: Subscription }>(`/api/subscriptions/${intoId}/merge`, { method: 'POST', body: JSON.stringify({ from_id: fromId }) });
 export const resetSubscription = (id: number) =>
   req<{ subscription: Subscription }>(`/api/subscriptions/${id}/reset`, { method: 'POST' });
 export const deleteSubscriptionEvent = (id: number, eventId: number) =>

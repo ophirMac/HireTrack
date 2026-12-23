@@ -5,20 +5,20 @@ import {
   SUB_DECISIONS,
   SUB_STATUSES,
   createSubscription,
-  deleteSubscription,
-  deleteSubscriptionEvent,
   getSubscription,
   getSubscriptionByKey,
   getSubscriptionScanState,
   listSubscriptionEvents,
+  hideSubscriptionEvent,
   listSubscriptions,
-  mergeSubscriptions,
   resetSubscriptionScanLedger,
   updateSubscription,
+  type BillingCycle,
   type Subscription,
 } from '../db/subscriptions';
 import { buildInsights } from '../services/subscription-insights.service';
-import { recomputeSubscription, serviceKey, subscriptionScanner } from '../services/subscription-scanner.service';
+import { mergeInto, recomputeSubscription, setVerdict, subscriptionScanner } from '../services/subscription-scanner.service';
+import { canonicalKey } from '../services/subscription-signals';
 import { gmailService } from '../services/gmail.service';
 import { logger } from '../utils/logger';
 
@@ -158,7 +158,7 @@ router.post('/', (req: Request, res: Response) => {
     res.status(400).json({ error: 'name is required' });
     return;
   }
-  let key = serviceKey(v.patch.name) || `manual${Date.now()}`;
+  let key = canonicalKey(v.patch.name) || `manual${Date.now()}`;
   if (getSubscriptionByKey(key)) key = `${key}${Date.now()}`;
 
   const sub = createSubscription({
@@ -181,7 +181,7 @@ router.get('/:id', (req: Request, res: Response) => {
     return;
   }
   const enriched = buildInsights(listSubscriptions()).subscriptions.find((s) => s.id === sub.id);
-  res.json({ subscription: enriched ?? sub, events: listSubscriptionEvents(sub.id) });
+  res.json({ subscription: enriched ?? sub, events: listSubscriptionEvents(sub.id, !!sub.dismissed_at).filter((e) => e.hidden_reason !== 'user') });
 });
 
 // PATCH /api/subscriptions/:id
@@ -198,7 +198,7 @@ router.patch('/:id', (req: Request, res: Response) => {
   }
   const patch = { ...v.patch };
   // Editing price/identity pins those fields against future scans.
-  if (['name', 'amount', 'currency', 'billing_cycle', 'category', 'plan_name'].some((k) => k in patch)) {
+  if (['name', 'amount', 'currency', 'billing_cycle', 'category', 'plan_name', 'next_renewal_at', 'trial_ends_at'].some((k) => k in patch)) {
     patch.user_edited = 1;
   }
   if ('status' in patch) patch.status_manual_at = new Date().toISOString().slice(0, 10);
@@ -215,7 +215,7 @@ router.post('/:id/reset', (req: Request, res: Response) => {
     res.status(404).json({ error: 'Subscription not found' });
     return;
   }
-  updateSubscription(id, { user_edited: 0, status_manual_at: null });
+  updateSubscription(id, { user_edited: 0, user_cycle: null, status_manual_at: null });
   res.json({ subscription: recomputeSubscription(id) });
 });
 
@@ -227,25 +227,44 @@ router.post('/:id/merge', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Valid id and from_id are required' });
     return;
   }
-  mergeSubscriptions(id, fromId);
-  res.json({ subscription: recomputeSubscription(id) });
+  res.json({ subscription: mergeInto(id, fromId) });
+});
+
+// POST /api/subscriptions/:id/verdict { verdict: 'yes' | 'no' | null, billing_cycle? } — is it a subscription at all?
+router.post('/:id/verdict', (req: Request, res: Response) => {
+  const id = parseId(req);
+  if (!id || !getSubscription(id)) {
+    res.status(404).json({ error: 'Subscription not found' });
+    return;
+  }
+  const { verdict, billing_cycle: cycle } = (req.body ?? {}) as { verdict?: unknown; billing_cycle?: unknown };
+  if (verdict !== 'yes' && verdict !== 'no' && verdict !== null) {
+    res.status(400).json({ error: "verdict must be 'yes', 'no' or null" });
+    return;
+  }
+  if (cycle !== undefined && !(BILLING_CYCLES as readonly unknown[]).includes(cycle)) {
+    res.status(400).json({ error: `billing_cycle must be one of ${BILLING_CYCLES.join(', ')}` });
+    return;
+  }
+  res.json({ subscription: setVerdict(id, verdict, cycle as BillingCycle | undefined) });
 });
 
 // DELETE /api/subscriptions/:id/events/:eventId — remove a mis-detected email
 router.delete('/:id/events/:eventId', (req: Request, res: Response) => {
   const id = parseId(req);
   const eventId = parseInt(req.params.eventId, 10);
-  if (!id || !deleteSubscriptionEvent(id, eventId)) {
+  if (!id || !listSubscriptionEvents(id, true).some((e) => e.id === eventId)) {
     res.status(404).json({ error: 'Event not found' });
     return;
   }
+  hideSubscriptionEvent(eventId, 'user');
   res.json({ subscription: recomputeSubscription(id) });
 });
 
-// DELETE /api/subscriptions/:id
+// DELETE /api/subscriptions/:id — hidden, not erased: it can be restored, and later receipts can't bring it back
 router.delete('/:id', (req: Request, res: Response) => {
   const id = parseId(req);
-  if (!id || !deleteSubscription(id)) {
+  if (!id || !setVerdict(id, 'no')) {
     res.status(404).json({ error: 'Subscription not found' });
     return;
   }

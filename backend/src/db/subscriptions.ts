@@ -46,6 +46,7 @@ export const CHARGE_EVENTS = [
   'payment_failed',
   'cancelled',
   'signup',
+  'refund',
   'one_off',
   'other',
 ] as const;
@@ -73,6 +74,13 @@ export interface Subscription {
   source: 'email' | 'manual';
   user_edited: number;
   status_manual_at: string | null;
+  /** 1 = the user said it is a subscription. */
+  user_verdict: number | null;
+  user_cycle: BillingCycle | null;
+  /** 1 = its emails show that it repeats. */
+  recurring: number;
+  dismissed_at: string | null;
+  dismissed_by: 'user' | 'auto' | null;
   created_at: string;
   updated_at: string;
 }
@@ -80,6 +88,9 @@ export interface Subscription {
 export interface SubscriptionWithStats extends Subscription {
   charge_count: number;
   total_spent: number | null;
+  last_event_at: string | null;
+  latest_subject: string | null;
+  latest_message_id: string | null;
 }
 
 export interface SubscriptionEvent {
@@ -97,6 +108,12 @@ export interface SubscriptionEvent {
   occurred_at: string;
   subject: string | null;
   from_address: string | null;
+  evidence: string | null;
+  /** 1/0 = the email does/doesn't show that it repeats; null = judged by an older version. */
+  recurring: number | null;
+  /** Why it doesn't count: a second email for one payment, ruled out by a re-check, or removed by the user. */
+  hidden_reason: 'duplicate' | 'not_subscription' | 'user' | null;
+  classifier_version: number;
   created_at: string;
 }
 
@@ -192,7 +209,33 @@ export function ensureSubscriptionTables(d: DatabaseSync): void {
       last_error               TEXT
     );
     INSERT OR IGNORE INTO subscription_scan_state (id) VALUES (1);
+
+    -- Names that were merged into another subscription, so new mail follows.
+    CREATE TABLE IF NOT EXISTS subscription_aliases (
+      key             TEXT PRIMARY KEY,
+      subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE
+    );
   `);
+  addColumns(d, 'subscriptions', {
+    user_verdict: 'INTEGER',
+    user_cycle: 'TEXT',
+    recurring: 'INTEGER NOT NULL DEFAULT 1',
+    dismissed_at: 'TEXT',
+    dismissed_by: 'TEXT',
+  });
+  addColumns(d, 'subscription_events', {
+    evidence: 'TEXT',
+    recurring: 'INTEGER',
+    hidden_reason: 'TEXT',
+    classifier_version: 'INTEGER NOT NULL DEFAULT 1',
+  });
+}
+
+function addColumns(d: DatabaseSync, table: string, columns: Record<string, string>): void {
+  const existing = new Set((d.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+  for (const [name, type] of Object.entries(columns)) {
+    if (!existing.has(name)) d.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+  }
 }
 
 const plain = <T>(o: unknown): T => Object.assign({}, o) as T;
@@ -204,10 +247,17 @@ export function listSubscriptions(): SubscriptionWithStats[] {
     .prepare(
       `SELECT s.*,
               (SELECT COUNT(*) FROM subscription_events e
-                WHERE e.subscription_id = s.id AND e.event_type = 'charge') AS charge_count,
-              (SELECT SUM(e.amount) FROM subscription_events e
-                WHERE e.subscription_id = s.id AND e.event_type IN ('charge','one_off')
-                  AND (e.currency IS NULL OR e.currency = s.currency)) AS total_spent
+                WHERE e.subscription_id = s.id AND e.event_type = 'charge' AND e.hidden_reason IS NULL) AS charge_count,
+              (SELECT SUM(CASE e.event_type WHEN 'refund' THEN -e.amount ELSE e.amount END) FROM subscription_events e
+                WHERE e.subscription_id = s.id AND e.event_type IN ('charge','one_off','refund')
+                  AND e.hidden_reason IS NULL
+                  AND (e.currency IS NULL OR e.currency = s.currency)) AS total_spent,
+              (SELECT MAX(e.occurred_at) FROM subscription_events e
+                WHERE e.subscription_id = s.id AND e.hidden_reason IS NULL) AS last_event_at,
+              (SELECT e.subject FROM subscription_events e
+                WHERE e.subscription_id = s.id ORDER BY e.occurred_at DESC, e.id LIMIT 1) AS latest_subject,
+              (SELECT e.gmail_message_id FROM subscription_events e
+                WHERE e.subscription_id = s.id ORDER BY e.occurred_at DESC, e.id LIMIT 1) AS latest_message_id
          FROM subscriptions s
         ORDER BY s.name COLLATE NOCASE`
     )
@@ -277,6 +327,11 @@ const UPDATABLE: Array<keyof Subscription> = [
   'notes',
   'user_edited',
   'status_manual_at',
+  'user_verdict',
+  'user_cycle',
+  'recurring',
+  'dismissed_at',
+  'dismissed_by',
 ];
 
 export function updateSubscription(id: number, patch: Partial<Subscription>): Subscription | undefined {
@@ -292,61 +347,119 @@ export function updateSubscription(id: number, patch: Partial<Subscription>): Su
   return getSubscription(id);
 }
 
-export function deleteSubscription(id: number): boolean {
-  return db().prepare(`DELETE FROM subscriptions WHERE id = ?`).run(id).changes > 0;
+/** True when the user has put their own work or a decision into it. */
+export function isCuratedSubscription(s: Subscription): boolean {
+  return (
+    s.source === 'manual' || s.user_edited === 1 || s.user_verdict === 1 || s.decision !== 'undecided' || !!s.notes || !!s.status_manual_at
+  );
+}
+
+export function getSubscriptionByAlias(key: string): Subscription | undefined {
+  const r = db()
+    .prepare(`SELECT s.* FROM subscriptions s JOIN subscription_aliases a ON a.subscription_id = s.id WHERE a.key = ?`)
+    .get(key);
+  return r ? plain<Subscription>(r) : undefined;
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
 
-export function listSubscriptionEvents(subscriptionId: number, limit = 500): SubscriptionEvent[] {
+/** Newest first. Leaves out emails that don't belong, unless `all`. */
+export function listSubscriptionEvents(subscriptionId: number, all = false): SubscriptionEvent[] {
   return db()
     .prepare(
-      `SELECT * FROM subscription_events WHERE subscription_id = ?
-        ORDER BY occurred_at DESC LIMIT ?`
+      `SELECT * FROM subscription_events
+        WHERE subscription_id = ? ${all ? '' : `AND (hidden_reason IS NULL OR hidden_reason = 'duplicate')`}
+        ORDER BY occurred_at DESC, id`
     )
-    .all(subscriptionId, limit)
+    .all(subscriptionId)
     .map((r) => plain<SubscriptionEvent>(r));
 }
 
-export function deleteSubscriptionEvent(subscriptionId: number, eventId: number): boolean {
-  return (
-    db()
-      .prepare(`DELETE FROM subscription_events WHERE id = ? AND subscription_id = ?`)
-      .run(eventId, subscriptionId).changes > 0
-  );
+export function hideSubscriptionEvent(eventId: number, reason: NonNullable<SubscriptionEvent['hidden_reason']>, version?: number): void {
+  db()
+    .prepare(`UPDATE subscription_events SET hidden_reason = ?, classifier_version = COALESCE(?, classifier_version) WHERE id = ?`)
+    .run(reason, version ?? null, eventId);
+}
+
+/** Emails a re-check ruled out count again once the user says it is a subscription. */
+export function unhideSubscriptionEvents(subscriptionId: number): void {
+  db()
+    .prepare(`UPDATE subscription_events SET hidden_reason = NULL WHERE subscription_id = ? AND hidden_reason = 'not_subscription'`)
+    .run(subscriptionId);
+}
+
+export function setDuplicateEvents(subscriptionId: number, ids: number[]): void {
+  const d = db();
+  d.prepare(`UPDATE subscription_events SET hidden_reason = NULL WHERE subscription_id = ? AND hidden_reason = 'duplicate'`).run(subscriptionId);
+  const mark = d.prepare(`UPDATE subscription_events SET hidden_reason = 'duplicate' WHERE id = ?`);
+  for (const id of ids) mark.run(id);
+}
+
+/** Events judged by an older version, oldest first. */
+export function listStaleSubscriptionEvents(version: number): SubscriptionEvent[] {
+  return db()
+    .prepare(
+      `SELECT * FROM subscription_events
+        WHERE classifier_version < ? AND gmail_message_id IS NOT NULL AND (hidden_reason IS NULL OR hidden_reason = 'duplicate')
+        ORDER BY occurred_at, id`
+    )
+    .all(version)
+    .map((r) => plain<SubscriptionEvent>(r));
+}
+
+export function markSubscriptionEventCurrent(eventId: number, version: number): void {
+  db().prepare(`UPDATE subscription_events SET classifier_version = ? WHERE id = ?`).run(version, eventId);
 }
 
 /** Moves every event of `fromId` onto `intoId`, then deletes `fromId`. */
-export function mergeSubscriptions(intoId: number, fromId: number): void {
+export function mergeSubscriptions(intoId: number, fromId: number, keys: string[]): void {
   const d = db();
-  d.prepare(`UPDATE subscription_events SET subscription_id = ? WHERE subscription_id = ?`).run(intoId, fromId);
-  d.prepare(`DELETE FROM subscriptions WHERE id = ?`).run(fromId);
+  d.exec('BEGIN');
+  try {
+    d.prepare(`UPDATE subscription_events SET subscription_id = ? WHERE subscription_id = ?`).run(intoId, fromId);
+    d.prepare(`UPDATE subscription_aliases SET subscription_id = ? WHERE subscription_id = ?`).run(intoId, fromId);
+    for (const key of keys) d.prepare(`INSERT OR REPLACE INTO subscription_aliases (key, subscription_id) VALUES (?, ?)`).run(key, intoId);
+    d.prepare(`DELETE FROM subscriptions WHERE id = ?`).run(fromId);
+    d.exec('COMMIT');
+  } catch (err) {
+    d.exec('ROLLBACK');
+    throw err;
+  }
 }
 
-export function insertSubscriptionEvent(data: Omit<SubscriptionEvent, 'id' | 'created_at'>): boolean {
-  const res = db()
+/**
+ * Adds an email, or refreshes it when it is read again. What the user removed
+ * stays removed, and an email stays with the subscription it is filed under.
+ */
+export function saveSubscriptionEvent(data: Omit<SubscriptionEvent, 'id' | 'created_at' | 'hidden_reason'>): void {
+  db()
     .prepare(
-      `INSERT OR IGNORE INTO subscription_events
-         (subscription_id, gmail_message_id, event_type, amount, currency, billing_cycle,
-          plan_name, next_renewal_at, trial_ends_at, cancel_url, occurred_at, subject, from_address)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO subscription_events
+         (subscription_id, gmail_message_id, event_type, amount, currency, billing_cycle, plan_name, next_renewal_at,
+          trial_ends_at, cancel_url, occurred_at, subject, from_address, evidence, recurring, classifier_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(gmail_message_id) DO UPDATE SET
+         event_type = excluded.event_type, amount = excluded.amount, currency = excluded.currency,
+         billing_cycle = excluded.billing_cycle, plan_name = excluded.plan_name, next_renewal_at = excluded.next_renewal_at,
+         trial_ends_at = excluded.trial_ends_at, cancel_url = excluded.cancel_url, occurred_at = excluded.occurred_at,
+         evidence = excluded.evidence, recurring = excluded.recurring, classifier_version = excluded.classifier_version,
+         hidden_reason = NULL
+       WHERE hidden_reason IS NOT 'user'`
     )
     .run(
-      data.subscription_id,
-      data.gmail_message_id,
-      data.event_type,
-      data.amount,
-      data.currency,
-      data.billing_cycle,
-      data.plan_name,
-      data.next_renewal_at,
-      data.trial_ends_at,
-      data.cancel_url,
-      data.occurred_at,
-      data.subject,
-      data.from_address
+      data.subscription_id, data.gmail_message_id, data.event_type, data.amount, data.currency, data.billing_cycle,
+      data.plan_name, data.next_renewal_at, data.trial_ends_at, data.cancel_url, data.occurred_at, data.subject,
+      data.from_address, data.evidence, data.recurring, data.classifier_version
     );
-  return res.changes > 0;
+}
+
+export function moveSubscriptionEvent(eventId: number, subscriptionId: number): void {
+  db().prepare(`UPDATE subscription_events SET subscription_id = ? WHERE id = ?`).run(subscriptionId, eventId);
+}
+
+export function getSubscriptionEventByMessage(gmailMessageId: string): SubscriptionEvent | undefined {
+  const r = db().prepare(`SELECT * FROM subscription_events WHERE gmail_message_id = ?`).get(gmailMessageId);
+  return r ? plain<SubscriptionEvent>(r) : undefined;
 }
 
 // ─── Scanned-email ledger ─────────────────────────────────────────────────────

@@ -262,7 +262,7 @@ the AI as examples. Everything can be undone from Review.
 the emails that are already tracked and hides companies that no longer qualify. Anything you confirmed or edited is kept,
 and hidden companies can be restored from Review → Removed.
 
-**When you find a mistake**, add it to `backend/test/fixtures.ts`, then:
+**When you find a mistake**, add it to `backend/test/fixtures.ts` (or `subscription-fixtures.ts`), then:
 
 ```bash
 cd backend
@@ -340,11 +340,17 @@ payments in your inbox, shows what you pay per month/year, and suggests what to 
 
 1. Gmail search for billing emails (receipts, renewals, trials, failed payments, cancellations) over the
    last 14 months on the first run, then incrementally (startup + daily at 06:30). Promotions are excluded.
-2. Each new email → `gpt-4o-mini` extracts service, plan, amount, currency, billing cycle, next renewal,
-   manage/cancel link, and the event type. App Store / Google Play / Stripe / PayPal receipts are attributed
-   to the underlying product (e.g. "iCloud+", not "Apple").
+2. Rules drop orders, trips and promotions. The AI reads the rest and must quote the email. The quote, service
+   name, price, currency and cancel link are then checked against the email, and anything not in it is discarded.
+   App Store / Google Play / Stripe / PayPal receipts go to the underlying product (e.g. "iCloud+", not "Apple").
 3. Events are stored per subscription (`subscription_events`), and the subscription's price, cycle, status
    and next renewal are **recomputed from the full history**, so results don't depend on scan order.
+   An invoice and a receipt for the same payment count once.
+   - **Unclear payments are asked about**, not counted: a single payment whose email doesn't say it repeats, or an
+     unknown billing cycle. Unanswered single payments move to *Removed* after 45 days.
+   - **Stopped payments** move to *Ended* and leave the total, even without a cancellation email.
+   - **Your corrections stick:** later receipts and full rescans can't bring back what you removed or merged.
+   - `SUBSCRIPTION_VERSION` works like `CLASSIFIER_VERSION`: when it goes up, the next scan re-checks tracked emails.
 4. Insights (`subscription-insights.service.ts`) normalize everything to monthly cost and build
    rule-based suggestions: planned cancels (cancel the day before renewal), trials ending, annual renewals
    within 30 days, overlapping services in the same category, price increases, failed payments,
@@ -360,7 +366,9 @@ display currency.
 | `GET /api/subscriptions/:id` | Detail + email history |
 | `POST /api/subscriptions` | Add manually |
 | `PATCH /api/subscriptions/:id` | Edit / set decision / status |
-| `DELETE /api/subscriptions/:id` | Remove |
+| `DELETE /api/subscriptions/:id` | Remove (can be restored) |
+| `POST /api/subscriptions/:id/verdict` | `{ verdict: "yes" \| "no" \| null, billing_cycle? }`: is it a subscription? |
+| `POST /api/subscriptions/:id/merge` | Fold `{ from_id }` into this one |
 | `POST /api/subscriptions/:id/reset` | Drop manual edits, re-derive from emails |
 | `DELETE /api/subscriptions/:id/events/:eventId` | Unlink a mis-detected email |
 | `POST /api/subscriptions/scan[?full=1]` | Scan now (`full=1` re-reads the whole window) |

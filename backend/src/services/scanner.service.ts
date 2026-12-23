@@ -41,7 +41,7 @@ import {
   type Company,
   type Email,
 } from '../db';
-import { gmailService } from './gmail.service';
+import { isGone, messageTraits, gmailService } from './gmail.service';
 import { openAIService, type Correction } from './openai.service';
 import { companyService } from './company.service';
 import { logoService } from './logo.service';
@@ -596,36 +596,14 @@ export class ScannerService {
 export const scannerService = new ScannerService();
 
 function toContent(email: Email): EmailContent {
-  let labelIds: string[] = [];
-  let isBulk = false;
-  try {
-    const raw = JSON.parse(email.raw_payload_json ?? '{}') as {
-      labelIds?: string[];
-      payload?: { headers?: Array<{ name?: string; value?: string }> };
-    };
-    labelIds = raw.labelIds ?? [];
-    isBulk = (raw.payload?.headers ?? []).some(
-      (h) =>
-        h.name?.toLowerCase() === 'list-unsubscribe' ||
-        (h.name?.toLowerCase() === 'precedence' && /bulk|list/i.test(h.value ?? ''))
-    );
-  } catch {
-    // Old rows may hold no headers; the rules cope without them.
-  }
   return {
     subject: email.subject,
     snippet: email.snippet,
     bodyText: email.body_text,
     fromAddress: email.from_address,
     fromName: email.from_name,
-    labelIds,
-    isBulk,
+    ...messageTraits(email.raw_payload_json),
   };
-}
-
-function isGone(err: unknown): boolean {
-  const e = err as { status?: unknown; code?: unknown };
-  return String(e?.status) === '404' || String(e?.code) === '404';
 }
 
 function errorMessage(err: unknown): string {
