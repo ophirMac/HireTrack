@@ -5,15 +5,16 @@ import useSWR from 'swr';
 import clsx from 'clsx';
 import SubLogo from './SubLogo';
 import SubscriptionForm from './SubscriptionForm';
+import ConfirmDialog from '../ui/ConfirmDialog';
 import {
   CATEGORY_META,
   CYCLE_LABEL,
   CYCLE_SHORT,
-  deleteSubscription,
   deleteSubscriptionEvent,
   fetchSubscription,
   fromUsd,
   longDate,
+  mergeSubscription,
   money,
   relDays,
   resetSubscription,
@@ -24,6 +25,7 @@ import {
 } from '@/lib/subscriptions';
 
 const EVENT_LABEL: Record<string, { label: string; cls: string }> = {
+  refund: { label: 'Refund', cls: 'text-sky-400 bg-sky-500/10' },
   charge: { label: 'Charged', cls: 'text-emerald-400 bg-emerald-500/10' },
   one_off: { label: 'Add-on', cls: 'text-sky-400 bg-sky-500/10' },
   renewal_notice: { label: 'Renewal notice', cls: 'text-zinc-300 bg-zinc-500/10' },
@@ -39,30 +41,38 @@ export default function SubscriptionDetail({
   sub,
   displayCurrency,
   fx,
+  others,
   onChanged,
-  onDeleted,
+  onRemove,
+  onMerged,
 }: {
   sub: Subscription;
   displayCurrency: string;
   fx: Record<string, number>;
   onChanged: () => void;
-  onDeleted: () => void;
+  onRemove: () => void;
+  /** Everything it could be merged into */
+  others: Subscription[];
+  onMerged: (into: Subscription) => void;
 }) {
   const { data, mutate } = useSWR(['subscription', sub.id], () => fetchSubscription(sub.id));
   const [editing, setEditing] = useState(false);
+  const [mergeInto, setMergeInto] = useState<Subscription | null>(null);
   const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const s = data?.subscription ?? sub;
   const events = data?.events ?? [];
   const cancelled = s.status === 'cancelled';
+  const ended = s.group === 'ended';
+  const removed = s.group === 'removed';
 
-  const run = async (fn: () => Promise<unknown>) => {
+  const run = async (fn: () => Promise<unknown>, gone = false) => {
     setBusy(true);
     setError(null);
     try {
       await fn();
+      if (gone) return;
       await mutate();
       onChanged();
     } catch (err) {
@@ -102,13 +112,13 @@ export default function SubscriptionDetail({
               {money(s.amount, s.currency)}
               <span className="text-base font-medium text-zinc-500">{CYCLE_SHORT[s.billing_cycle]}</span>
             </p>
-            {showMonthlyEq && !cancelled && (
+            {showMonthlyEq && s.monthly_usd > 0 && (
               <p className="text-xs text-zinc-500 mt-1">
                 ≈ {money(fromUsd(s.monthly_usd, displayCurrency, fx), displayCurrency)}/mo ·{' '}
                 {money(fromUsd(s.yearly_usd, displayCurrency, fx), displayCurrency, true)}/yr
               </p>
             )}
-            {!showMonthlyEq && !cancelled && (
+            {!showMonthlyEq && s.monthly_usd > 0 && (
               <p className="text-xs text-zinc-500 mt-1">
                 {money(fromUsd(s.yearly_usd, displayCurrency, fx), displayCurrency, true)} per year
               </p>
@@ -132,7 +142,13 @@ export default function SubscriptionDetail({
       </div>
 
       {/* Decision */}
-      {!cancelled && (
+      {ended && s.looks_inactive && (
+        <div className="flex items-center justify-between gap-3 text-sm">
+          <p className="text-zinc-400">No receipt since {longDate(s.last_charged_at ?? s.last_event_at)}, so it isn’t counted.</p>
+          <button className="btn-quiet" disabled={busy} onClick={() => patch({ decision: 'keep' })}>Still active</button>
+        </div>
+      )}
+      {!ended && !removed && (
         <div>
           <p className="text-xs font-medium text-zinc-400 mb-2">Your call</p>
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-surface-border">
@@ -259,9 +275,10 @@ export default function SubscriptionDetail({
               return (
                 <li key={e.id} className="flex items-center gap-3 px-3 py-2.5 bg-surface/50">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
+                    <div className={clsx('flex items-center gap-2', e.hidden_reason && 'opacity-60')}>
                       <span className={clsx('text-[10px] px-1.5 py-0.5 rounded font-medium', meta.cls)}>{meta.label}</span>
                       <span className="text-xs text-zinc-500">{longDate(e.occurred_at)}</span>
+                      {e.hidden_reason === 'duplicate' && <span className="text-xs text-zinc-500">same payment, not counted</span>}
                     </div>
                     {e.gmail_message_id ? (
                       <a
@@ -280,7 +297,8 @@ export default function SubscriptionDetail({
                     <span className="text-sm tabular-nums text-zinc-200">{money(e.amount, e.currency ?? s.currency)}</span>
                   )}
                   <button
-                    title="Not related — remove"
+                    title="Not part of this subscription"
+                    aria-label="Remove this email"
                     disabled={busy}
                     onClick={() => run(() => deleteSubscriptionEvent(s.id, e.id))}
                     className="p-1 rounded text-zinc-600 hover:text-red-400 hover:bg-red-500/10"
@@ -296,30 +314,38 @@ export default function SubscriptionDetail({
         )}
       </div>
 
-      {/* Danger */}
-      <div className="pt-2 pb-2">
-        {confirmDelete ? (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-zinc-400 flex-1">Remove from the list? Future scans won&apos;t re-add these emails.</span>
-            <button onClick={() => setConfirmDelete(false)} className="px-3 py-1.5 text-xs text-zinc-400">
-              No
-            </button>
-            <button
-              onClick={async () => {
-                await deleteSubscription(s.id);
-                onDeleted();
+      {/* Corrections */}
+      {!removed && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 pb-2">
+          {others.length > 0 && (
+            <select
+              aria-label="Merge into another subscription"
+              className="field w-auto max-w-[14rem]"
+              value=""
+              disabled={busy}
+              onChange={(e) => {
+                const target = others.find((o) => o.id === Number(e.target.value));
+                if (target) setMergeInto(target);
               }}
-              className="px-3 py-1.5 rounded-lg bg-red-500/15 text-red-400 text-xs font-medium"
             >
-              Remove
-            </button>
-          </div>
-        ) : (
-          <button onClick={() => setConfirmDelete(true)} className="text-xs text-zinc-600 hover:text-red-400">
-            Not a subscription? Remove it
-          </button>
-        )}
-      </div>
+              <option value="">Same as…</option>
+              {others.map((o) => (
+                <option key={o.id} value={o.id}>{o.name}</option>
+              ))}
+            </select>
+          )}
+          <button onClick={onRemove} className="btn-danger">Not a subscription</button>
+        </div>
+      )}
+      {mergeInto && (
+        <ConfirmDialog
+          title={`Merge into ${mergeInto.name}?`}
+          body={`Emails from ${s.name} move to ${mergeInto.name}, and future ones follow. This can’t be undone.`}
+          confirmLabel="Merge"
+          onClose={() => setMergeInto(null)}
+          onConfirm={() => run(async () => onMerged((await mergeSubscription(mergeInto.id, s.id)).subscription), true)}
+        />
+      )}
     </div>
   );
 }

@@ -6,7 +6,7 @@
  * currency using the same FX table (returned with the payload).
  */
 import type { BillingCycle, SubscriptionWithStats } from '../db/subscriptions';
-import { addCycle } from './subscription-scanner.service';
+import { addCycle } from './subscription-signals';
 
 // Units of currency per 1 USD. Approximate — good enough for budgeting.
 const DEFAULT_FX: Record<string, number> = {
@@ -58,8 +58,14 @@ export interface EnrichedSubscription extends SubscriptionWithStats {
   /** Day before the next renewal — the latest safe day to cancel. */
   cancel_by: string | null;
   days_until_renewal: number | null;
-  /** Active but no charge seen for well over one cycle. */
+  /** Payments stopped without a cancellation email, so it no longer counts. */
   looks_inactive: boolean;
+  /**
+   * active: counted. check: may not be a subscription, or how often it bills is
+   * unknown, so you are asked and it isn't counted. ended. removed: by you, a
+   * re-check, or because it was a single payment that never repeated.
+   */
+  group: 'active' | 'check' | 'ended' | 'removed';
 }
 
 export type RecommendationKind =
@@ -114,13 +120,41 @@ function minusDays(iso: string, n: number): string {
 
 /** Rolls a past renewal date forward by whole cycles until it's today or later. */
 function rollForward(iso: string, cycle: BillingCycle, today: Date): string {
-  let cur = iso.slice(0, 10);
-  for (let i = 0; i < 60 && daysBetween(cur, today) < 0; i++) {
-    const next = addCycle(cur, cycle === 'unknown' ? 'monthly' : cycle);
+  const from = iso.slice(0, 10);
+  let cur = from;
+  // Counted from the first date, so the 31st doesn't drift to the 28th
+  for (let i = 1; i < 400 && daysBetween(cur, today) < 0; i++) {
+    const next = addCycle(from, cycle, i);
     if (!next) break;
     cur = next;
   }
   return cur;
+}
+
+/** Have payments stopped? Only for entries built from emails that you didn't say to keep. */
+function hasStopped(s: SubscriptionWithStats, today: Date): boolean {
+  if (s.source !== 'email' || s.decision === 'keep') return false;
+  const ago = (iso: string | null): number => (iso ? -daysBetween(iso, today) : 0);
+  if (s.status === 'trial') return s.trial_ends_at ? ago(s.trial_ends_at) > 10 : ago(s.last_event_at) > 45;
+  if (s.status === 'payment_issue') return ago(s.last_event_at) > 45;
+  const grace = s.billing_cycle === 'yearly' ? 45 : s.billing_cycle === 'weekly' ? 10 : 20;
+  if (s.next_renewal_at) return ago(s.next_renewal_at) > grace;
+  return !s.last_charged_at && ago(s.last_event_at) > (s.billing_cycle === 'yearly' ? 400 : 60);
+}
+
+/** One unrepeated payment is asked about for this long, then treated as a one-off. */
+const ONE_OFF_DAYS = 45;
+
+function groupOf(s: SubscriptionWithStats, stopped: boolean, today: Date): EnrichedSubscription['group'] {
+  if (s.dismissed_at) return 'removed';
+  const vouched = s.source === 'manual' || s.user_edited === 1 || s.user_verdict === 1 || s.decision !== 'undecided';
+  if (!vouched && !s.recurring) {
+    return s.last_event_at && -daysBetween(s.last_event_at, today) > ONE_OFF_DAYS ? 'removed' : 'check';
+  }
+  if (s.status === 'cancelled' || stopped) return 'ended';
+  // Counting a yearly price as monthly would be 12 times too much
+  if (s.source === 'email' && !s.user_edited && s.billing_cycle === 'unknown' && s.status === 'active' && s.amount !== null) return 'check';
+  return 'active';
 }
 
 const fmtMoney = (amount: number | null, currency: string): string => {
@@ -171,31 +205,23 @@ export function buildInsights(subs: SubscriptionWithStats[]): {
 
   const enriched: EnrichedSubscription[] = subs.map((s) => {
     const monthly = s.amount != null ? toUsd(s.amount, s.currency, fx) * MONTHLY_FACTOR[s.billing_cycle] : 0;
-    let next = s.next_renewal_at;
-    let looksInactive = false;
-
-    if (isLive(s) && next && daysBetween(next, today) < 0) {
-      // Renewal date passed without a new receipt. Allow a grace period
-      // (receipts can lag / be filtered) before calling it inactive.
-      const overdue = -daysBetween(next, today);
-      const grace = s.billing_cycle === 'yearly' ? 45 : s.billing_cycle === 'weekly' ? 10 : 20;
-      looksInactive = s.source === 'email' && overdue > grace;
-      next = rollForward(next, s.billing_cycle, today);
-    }
-
-    const live = isLive(s);
+    const looksInactive = isLive(s) && hasStopped(s, today);
+    const group = groupOf(s, looksInactive, today);
+    const live = group === 'active' && isLive(s);
+    const next = live && s.next_renewal_at ? rollForward(s.next_renewal_at, s.billing_cycle, today) : null;
     return {
       ...s,
-      next_renewal_at: live ? next : s.next_renewal_at,
+      next_renewal_at: next,
       monthly_usd: live ? monthly : 0,
       yearly_usd: live ? monthly * 12 : 0,
-      cancel_by: live && next ? minusDays(next, 1) : null,
-      days_until_renewal: live && next ? daysBetween(next, today) : null,
+      cancel_by: next ? minusDays(next, 1) : null,
+      days_until_renewal: next ? daysBetween(next, today) : null,
       looks_inactive: looksInactive,
+      group,
     };
   });
 
-  const live = enriched.filter(isLive);
+  const live = enriched.filter((s) => s.group === 'active' && isLive(s));
   const recs: Recommendation[] = [];
   const add = (r: Recommendation): void => {
     if (!recs.some((x) => x.id === r.id)) recs.push(r);
@@ -283,21 +309,7 @@ export function buildInsights(subs: SubscriptionWithStats[]): {
       });
     }
 
-    if (s.looks_inactive) {
-      add({
-        id: `inactive:${s.id}`,
-        kind: 'looks_inactive',
-        priority: 'low',
-        subscription_ids: [s.id],
-        title: `Is ${s.name} still active?`,
-        detail: `No receipt since ${s.last_charged_at ? fmtDate(s.last_charged_at) : 'a while'}. If you already cancelled, mark it cancelled so totals stay accurate.`,
-        action: 'confirm',
-        act_by: null,
-        yearly_savings_usd: null,
-      });
-    }
-
-    if (s.billing_cycle === 'monthly' && s.monthly_usd >= 8 && s.charge_count >= 6 && !s.looks_inactive) {
+    if (s.billing_cycle === 'monthly' && s.monthly_usd >= 8 && s.charge_count >= 6) {
       add({
         id: `annual:${s.id}`,
         kind: 'switch_to_annual',
@@ -310,6 +322,22 @@ export function buildInsights(subs: SubscriptionWithStats[]): {
         yearly_savings_usd: s.yearly_usd * 0.15,
       });
     }
+  }
+
+  for (const s of enriched) {
+    // Asked once, soon after it stops; older ones just sit under Ended
+    if (s.group !== 'ended' || !s.looks_inactive || !s.last_event_at || -daysBetween(s.last_event_at, today) > 150) continue;
+    add({
+      id: `inactive:${s.id}`,
+      kind: 'looks_inactive',
+      priority: 'low',
+      subscription_ids: [s.id],
+      title: `Has ${s.name} ended?`,
+      detail: `No receipt since ${fmtDate(s.last_charged_at ?? s.last_event_at)}, so it is no longer counted in your total.`,
+      action: 'confirm',
+      act_by: null,
+      yearly_savings_usd: null,
+    });
   }
 
   // Overlaps within a category.
@@ -340,7 +368,7 @@ export function buildInsights(subs: SubscriptionWithStats[]): {
   if (live.length >= 3) {
     for (const s of live) {
       if (s.decision !== 'undecided') continue;
-      if (s.monthly_usd / totalMonthly >= 0.35 && s.monthly_usd >= 15) {
+      if (totalMonthly > 0 && s.monthly_usd / totalMonthly >= 0.35 && s.monthly_usd >= 15) {
         add({
           id: `big:${s.id}`,
           kind: 'big_ticket',

@@ -35,6 +35,31 @@ export interface ParsedEmail {
   rawPayloadJson: string;
 }
 
+/** Labels and mailing-list headers from a stored Gmail payload. */
+export function messageTraits(rawPayloadJson: string | null): { labelIds: string[]; isBulk: boolean } {
+  try {
+    const raw = JSON.parse(rawPayloadJson ?? '{}') as {
+      labelIds?: string[];
+      payload?: { headers?: Array<{ name?: string; value?: string }> };
+    };
+    return {
+      labelIds: raw.labelIds ?? [],
+      isBulk: (raw.payload?.headers ?? []).some(
+        (h) =>
+          h.name?.toLowerCase() === 'list-unsubscribe' ||
+          (h.name?.toLowerCase() === 'precedence' && /bulk|list/i.test(h.value ?? ''))
+      ),
+    };
+  } catch {
+    return { labelIds: [], isBulk: false };
+  }
+}
+
+export function isGone(err: unknown): boolean {
+  const e = err as { status?: unknown; code?: unknown };
+  return String(e?.status) === '404' || String(e?.code) === '404';
+}
+
 export interface ListMessagesPage {
   messageIds: string[];
   nextPageToken: string | null;
